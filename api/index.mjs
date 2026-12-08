@@ -1,4 +1,4 @@
-import { handleRequest } from '../server.mjs';
+import { handleRequest } from '../lib/server.mjs';
 
 export const config = {
   api: {
