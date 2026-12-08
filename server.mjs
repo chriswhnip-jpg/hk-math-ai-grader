@@ -7,7 +7,8 @@ import { fileURLToPath } from 'node:url';
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const PUBLIC_DIR = path.join(__dirname, 'public');
-const DATA_DIR = path.join(__dirname, 'data');
+const IS_VERCEL = Boolean(process.env.VERCEL);
+const DATA_DIR = IS_VERCEL ? '/tmp/hk-math-grader-data' : path.join(__dirname, 'data');
 const CONFIG_FILE = path.join(DATA_DIR, 'config.json');
 const RECORDS_FILE = path.join(DATA_DIR, 'class_records.json');
 const USERS_FILE = path.join(DATA_DIR, 'users.json');
@@ -1282,8 +1283,17 @@ function buildCsvContent(records) {
 }
 
 // ================= HTTP SERVER =================
-const server = http.createServer(async (req, res) => {
+let bootstrapPromise = null;
+function ensureBootstrapped() {
+  if (!bootstrapPromise) {
+    bootstrapPromise = bootstrapFromDriveIfNeeded().catch(err => console.warn(err));
+  }
+  return bootstrapPromise;
+}
+
+export async function handleRequest(req, res) {
   try {
+    await ensureBootstrapped();
     const reqUrl = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
     const pathname = decodeURIComponent(reqUrl.pathname);
 
@@ -1844,11 +1854,13 @@ const server = http.createServer(async (req, res) => {
     console.error('[Server Error]', err);
     sendJson(res, 500, { error: err.message || '伺服器內部錯誤' });
   }
-});
+}
 
-bootstrapFromDriveIfNeeded().then(() => {
-  server.listen(PORT, '0.0.0.0', () => {
-    console.log(`HK Secondary Math AI Grader running at http://localhost:${PORT}`);
+if (!IS_VERCEL) {
+  ensureBootstrapped().then(() => {
+    const server = http.createServer(handleRequest);
+    server.listen(PORT, '0.0.0.0', () => {
+      console.log(`HK Secondary Math AI Grader running at http://localhost:${PORT}`);
+    });
   });
-});
-
+}
