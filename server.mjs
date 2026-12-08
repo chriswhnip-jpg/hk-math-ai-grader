@@ -1864,3 +1864,4 @@ if (!IS_VERCEL) {
     });
   });
 }
+export default handleRequest;
