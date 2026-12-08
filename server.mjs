@@ -1,6 +1,7 @@
 import http from 'node:http';
 import fs from 'node:fs/promises';
 import path from 'node:path';
+import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -9,6 +10,7 @@ const PUBLIC_DIR = path.join(__dirname, 'public');
 const DATA_DIR = path.join(__dirname, 'data');
 const CONFIG_FILE = path.join(DATA_DIR, 'config.json');
 const RECORDS_FILE = path.join(DATA_DIR, 'class_records.json');
+const USERS_FILE = path.join(DATA_DIR, 'users.json');
 const GDRIVE_SCRIPT_FILE = path.join(__dirname, 'google-apps-script', 'Code.gs');
 
 const PORT = Number(process.env.PORT || 3080);
@@ -19,6 +21,7 @@ const MIME_TYPES = {
   '.js': 'application/javascript; charset=utf-8',
   '.mjs': 'application/javascript; charset=utf-8',
   '.json': 'application/json; charset=utf-8',
+  '.webmanifest': 'application/manifest+json; charset=utf-8',
   '.svg': 'image/svg+xml',
   '.png': 'image/png',
   '.jpg': 'image/jpeg',
@@ -28,8 +31,12 @@ const MIME_TYPES = {
 };
 
 // ================= CONFIG MANAGEMENT =================
+let cachedSessionSecret = process.env.SESSION_SECRET || '';
+
 async function loadServerConfig() {
   const defaults = {
+    schoolName: process.env.SCHOOL_NAME || '',
+    sessionSecret: cachedSessionSecret || '',
     provider: 'gemini',
     geminiApiKey: process.env.GEMINI_API_KEY || '',
     geminiModel: process.env.GEMINI_MODEL || 'gemini-2.5-flash',
@@ -41,26 +48,44 @@ async function loadServerConfig() {
     gdriveAutoSync: true,
     gdriveIncludeImages: false
   };
+  let merged = defaults;
   try {
     const raw = await fs.readFile(CONFIG_FILE, 'utf8');
     const saved = JSON.parse(raw);
-    return {
+    merged = {
       ...defaults,
       ...saved,
+      schoolName: saved.schoolName !== undefined ? saved.schoolName : defaults.schoolName,
+      sessionSecret: process.env.SESSION_SECRET || saved.sessionSecret || defaults.sessionSecret,
       geminiApiKey: saved.geminiApiKey || defaults.geminiApiKey,
       openaiApiKey: saved.openaiApiKey || defaults.openaiApiKey,
       gdriveWebhookUrl: saved.gdriveWebhookUrl !== undefined ? saved.gdriveWebhookUrl : defaults.gdriveWebhookUrl,
       gdriveSecret: saved.gdriveSecret !== undefined ? saved.gdriveSecret : defaults.gdriveSecret
     };
   } catch {
-    return defaults;
+    merged = defaults;
   }
+  if (!merged.sessionSecret) {
+    merged.sessionSecret = crypto.randomBytes(32).toString('hex');
+    cachedSessionSecret = merged.sessionSecret;
+    try {
+      await fs.mkdir(DATA_DIR, { recursive: true });
+      await fs.writeFile(CONFIG_FILE, JSON.stringify(merged, null, 2), 'utf8');
+    } catch {
+      // ignore write error on read-only fs
+    }
+  } else {
+    cachedSessionSecret = merged.sessionSecret;
+  }
+  return merged;
 }
 
 async function saveServerConfig(patch) {
   await fs.mkdir(DATA_DIR, { recursive: true });
   const current = await loadServerConfig();
   const next = {
+    schoolName: patch.schoolName !== undefined ? String(patch.schoolName).trim() : current.schoolName,
+    sessionSecret: current.sessionSecret || cachedSessionSecret || crypto.randomBytes(32).toString('hex'),
     provider: patch.provider === 'openai' ? 'openai' : (patch.provider === 'gemini' ? 'gemini' : current.provider),
     geminiApiKey: patch.geminiApiKey !== undefined ? String(patch.geminiApiKey).trim() : current.geminiApiKey,
     geminiModel: patch.geminiModel ? String(patch.geminiModel).trim() : current.geminiModel,
@@ -82,22 +107,24 @@ function maskKey(k) {
   return `${k.slice(0, 6)}...${k.slice(-4)}`;
 }
 
-async function resolveEffectiveConfig(clientConfig = {}) {
+async function resolveEffectiveConfig(clientConfig = {}, allowClientOverride = false) {
   const serverCfg = await loadServerConfig();
-  const provider = clientConfig.provider || serverCfg.provider || 'gemini';
-  const geminiApiKey = (clientConfig.geminiApiKey || '').trim() || serverCfg.geminiApiKey || '';
-  const geminiModel = (clientConfig.geminiModel || '').trim() || serverCfg.geminiModel || 'gemini-2.5-flash';
-  const openaiApiKey = (clientConfig.openaiApiKey || '').trim() || serverCfg.openaiApiKey || '';
-  const openaiBaseUrl = ((clientConfig.openaiBaseUrl || '').trim() || serverCfg.openaiBaseUrl || 'https://api.openai.com/v1').replace(/\/+$/, '');
-  const openaiModel = (clientConfig.openaiModel || '').trim() || serverCfg.openaiModel || 'gpt-4o-mini';
+  const cc = allowClientOverride ? (clientConfig || {}) : {};
+  const provider = cc.provider || serverCfg.provider || 'gemini';
+  const geminiApiKey = (cc.geminiApiKey || '').trim() || serverCfg.geminiApiKey || '';
+  const geminiModel = (cc.geminiModel || '').trim() || serverCfg.geminiModel || 'gemini-2.5-flash';
+  const openaiApiKey = (cc.openaiApiKey || '').trim() || serverCfg.openaiApiKey || '';
+  const openaiBaseUrl = ((cc.openaiBaseUrl || '').trim() || serverCfg.openaiBaseUrl || 'https://api.openai.com/v1').replace(/\/+$/, '');
+  const openaiModel = (cc.openaiModel || '').trim() || serverCfg.openaiModel || 'gpt-4o-mini';
 
-  const gdriveWebhookUrl = (clientConfig.gdriveWebhookUrl || '').trim() || serverCfg.gdriveWebhookUrl || '';
-  const gdriveSecret = (clientConfig.gdriveSecret || '').trim() || serverCfg.gdriveSecret || '';
-  const gdriveAutoSync = clientConfig.gdriveAutoSync !== undefined ? Boolean(clientConfig.gdriveAutoSync) : Boolean(serverCfg.gdriveAutoSync);
-  const gdriveIncludeImages = clientConfig.gdriveIncludeImages !== undefined ? Boolean(clientConfig.gdriveIncludeImages) : Boolean(serverCfg.gdriveIncludeImages);
+  const gdriveWebhookUrl = (cc.gdriveWebhookUrl || '').trim() || serverCfg.gdriveWebhookUrl || '';
+  const gdriveSecret = (cc.gdriveSecret || '').trim() || serverCfg.gdriveSecret || '';
+  const gdriveAutoSync = cc.gdriveAutoSync !== undefined ? Boolean(cc.gdriveAutoSync) : Boolean(serverCfg.gdriveAutoSync);
+  const gdriveIncludeImages = cc.gdriveIncludeImages !== undefined ? Boolean(cc.gdriveIncludeImages) : Boolean(serverCfg.gdriveIncludeImages);
 
   const hasKey = provider === 'openai' ? Boolean(openaiApiKey) : Boolean(geminiApiKey);
   return {
+    schoolName: serverCfg.schoolName || '',
     provider,
     geminiApiKey,
     geminiModel,
@@ -794,6 +821,184 @@ function generateParametricFallback({ topicId = '', topicName = '', difficultyMo
   };
 }
 
+// ================= AUTHENTICATION & USER ACCOUNTS =================
+function normalizeClassName(c) {
+  return String(c || '').trim().toUpperCase().replace(/\s+/g, '');
+}
+
+function normalizeUsername(u) {
+  return String(u || '').trim().toLowerCase().replace(/[^a-z0-9._@-]/g, '');
+}
+
+function hashPassword(plain) {
+  const salt = crypto.randomBytes(16).toString('hex');
+  const derived = crypto.scryptSync(String(plain), salt, 32).toString('hex');
+  return `${salt}:${derived}`;
+}
+
+function verifyPassword(plain, storedHash) {
+  if (!storedHash || !storedHash.includes(':')) return false;
+  const [salt, keyHex] = storedHash.split(':');
+  if (!salt || !keyHex) return false;
+  const derived = crypto.scryptSync(String(plain), salt, 32);
+  const storedBuf = Buffer.from(keyHex, 'hex');
+  if (derived.length !== storedBuf.length) return false;
+  return crypto.timingSafeEqual(derived, storedBuf);
+}
+
+function signSessionToken(user, secret) {
+  const payload = {
+    uid: user.id,
+    u: user.username,
+    role: user.role,
+    exp: Date.now() + 14 * 24 * 60 * 60 * 1000 // 14 days
+  };
+  const body = Buffer.from(JSON.stringify(payload)).toString('base64url');
+  const sig = crypto.createHmac('sha256', secret).update(body).digest('base64url');
+  return `${body}.${sig}`;
+}
+
+function verifySessionToken(token, secret) {
+  if (!token || typeof token !== 'string' || !token.includes('.')) return null;
+  const [body, sig] = token.split('.');
+  if (!body || !sig) return null;
+  const expected = crypto.createHmac('sha256', secret).update(body).digest('base64url');
+  const a = Buffer.from(sig);
+  const b = Buffer.from(expected);
+  if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) return null;
+  try {
+    const data = JSON.parse(Buffer.from(body, 'base64url').toString('utf8'));
+    if (!data || !data.uid || Date.now() > Number(data.exp || 0)) return null;
+    return data;
+  } catch {
+    return null;
+  }
+}
+
+function sanitizeUser(u) {
+  return {
+    id: u.id,
+    role: u.role,
+    username: u.username,
+    className: u.className || '',
+    studentNo: u.studentNo || '',
+    studentName: u.studentName || '',
+    active: u.active !== false,
+    createdAt: u.createdAt || ''
+  };
+}
+
+async function loadUsers() {
+  try {
+    const raw = await fs.readFile(USERS_FILE, 'utf8');
+    const arr = JSON.parse(raw);
+    if (Array.isArray(arr) && arr.length > 0) return arr;
+  } catch {
+    // seed below
+  }
+  return ensureSeededUsers();
+}
+
+async function saveUsers(users) {
+  await fs.mkdir(DATA_DIR, { recursive: true });
+  await fs.writeFile(USERS_FILE, JSON.stringify(users, null, 2), 'utf8');
+}
+
+async function ensureSeededUsers() {
+  const teacherUser = normalizeUsername(process.env.TEACHER_USERNAME || 'teacher') || 'teacher';
+  const teacherPass = process.env.TEACHER_PASSWORD || 'math2026';
+  const now = new Date().toISOString();
+
+  const seeded = [
+    {
+      id: 'teacher-main',
+      role: 'teacher',
+      username: teacherUser,
+      className: '教師',
+      studentNo: '',
+      studentName: '數學科老師',
+      passwordHash: hashPassword(teacherPass),
+      active: true,
+      createdAt: now
+    },
+    {
+      id: 'stu-demo-01',
+      role: 'student',
+      username: 'demo',
+      className: '4A',
+      studentNo: '01',
+      studentName: '示範學生',
+      passwordHash: hashPassword('123456'),
+      active: true,
+      createdAt: now
+    }
+  ];
+  await saveUsers(seeded);
+  return seeded;
+}
+
+async function ensureEnvTeacherExists() {
+  const users = await loadUsers();
+  const envUser = normalizeUsername(process.env.TEACHER_USERNAME || 'teacher') || 'teacher';
+  const envPass = process.env.TEACHER_PASSWORD || '';
+  let teacher = users.find(u => u.role === 'teacher' && u.username === envUser);
+  if (!teacher) {
+    teacher = {
+      id: 'teacher-main',
+      role: 'teacher',
+      username: envUser,
+      className: '教師',
+      studentNo: '',
+      studentName: '數學科老師',
+      passwordHash: hashPassword(envPass || 'math2026'),
+      active: true,
+      createdAt: new Date().toISOString()
+    };
+    users.unshift(teacher);
+    await saveUsers(users);
+  } else if (envPass && !verifyPassword(envPass, teacher.passwordHash)) {
+    // Keep env TEACHER_PASSWORD in sync if explicitly configured on Render
+    teacher.passwordHash = hashPassword(envPass);
+    await saveUsers(users);
+  }
+  return users;
+}
+
+async function authenticateRequest(req) {
+  const authHeader = req.headers.authorization || '';
+  const match = authHeader.match(/^Bearer\s+(.+)$/i);
+  if (!match) return null;
+  const cfg = await loadServerConfig();
+  const payload = verifySessionToken(match[1].trim(), cfg.sessionSecret);
+  if (!payload) return null;
+  const users = await loadUsers();
+  const user = users.find(u => u.id === payload.uid && u.active !== false);
+  return user || null;
+}
+
+// ================= AI RATE LIMITING (STUDENTS) =================
+const aiRateBuckets = new Map(); // key -> timestamps[]
+
+function checkAiRateLimit(user, req) {
+  if (user && user.role === 'teacher') return { ok: true };
+  const key = user ? `u:${user.id}` : `ip:${req.socket?.remoteAddress || 'unknown'}`;
+  const now = Date.now();
+  const oneMinAgo = now - 60 * 1000;
+  const oneHourAgo = now - 60 * 60 * 1000;
+  const list = (aiRateBuckets.get(key) || []).filter(ts => ts > oneHourAgo);
+  const lastMinCount = list.filter(ts => ts > oneMinAgo).length;
+
+  if (lastMinCount >= 6) {
+    return { ok: false, error: '操作太頻繁，請稍等約 1 分鐘再交給 AI 批改或生成類題（亦可先使用「學生自對計分」）。' };
+  }
+  if (list.length >= 45) {
+    return { ok: false, error: '本小時 AI 使用次數已達上限（45 次），請稍後再試或改用「學生自對 Marking Scheme 計分」。' };
+  }
+  list.push(now);
+  aiRateBuckets.set(key, list);
+  return { ok: true };
+}
+
 // ================= CLASS RECORDS & SCHOOL GOOGLE DRIVE SYNC =================
 async function loadClassRecords() {
   try {
@@ -807,13 +1012,13 @@ async function loadClassRecords() {
 
 async function saveClassRecords(records) {
   await fs.mkdir(DATA_DIR, { recursive: true });
-  // Keep latest 2000 records locally
   await fs.writeFile(RECORDS_FILE, JSON.stringify(records.slice(0, 2000), null, 2), 'utf8');
 }
 
 function buildStatusPayload(cfg) {
   return {
     ok: true,
+    schoolName: cfg.schoolName || '',
     provider: cfg.provider,
     hasServerGeminiKey: Boolean(cfg.geminiApiKey),
     geminiKeyMasked: maskKey(cfg.geminiApiKey),
@@ -830,13 +1035,11 @@ function buildStatusPayload(cfg) {
   };
 }
 
-async function pushToSchoolGoogleDrive({ webhookUrl, secret, action = 'append', records = [] }) {
+async function pushToSchoolGoogleDrive({ webhookUrl, secret, action = 'append', records = [], users = [] }) {
   if (!webhookUrl) {
     return { ok: false, skipped: true, error: '未設定學校 Google Drive 同步網址' };
   }
 
-  // Google Workspace domains often generate /a/macros/<domain>/s/<id>/exec;
-  // also try the standard public /macros/s/<id>/exec URL if needed.
   const urlsToTry = [webhookUrl];
   const workspaceMatch = webhookUrl.match(/^https:\/\/script\.google\.com\/a\/macros\/[^/]+\/s\/(.+)$/);
   if (workspaceMatch) {
@@ -853,7 +1056,8 @@ async function pushToSchoolGoogleDrive({ webhookUrl, secret, action = 'append', 
         body: JSON.stringify({
           action,
           secret: secret || '',
-          records
+          records,
+          users
         })
       });
       const text = await resp.text();
@@ -863,7 +1067,7 @@ async function pushToSchoolGoogleDrive({ webhookUrl, secret, action = 'append', 
       } catch {
         const isLoginWall = /accounts\.google\.com|ServiceLogin|<html/i.test(text);
         lastError = isLoginWall
-          ? `學校 Google Workspace 要求登入驗證（HTTP ${resp.status}）。請確認 Apps Script「部署 > 管理部署作業」的「誰可以存取」已設為「所有人」（如學校 IT 限制了「所有人」，建議改用個人 Gmail 建立中轉試算表再共用回學校 Drive）。`
+          ? `學校 Google Workspace 要求登入驗證（HTTP ${resp.status}）。請確認 Apps Script「誰可以存取」已設為「所有人」。`
           : `Google Apps Script 回應非 JSON（HTTP ${resp.status}），請確認網址結尾為 /exec。`;
         continue;
       }
@@ -879,23 +1083,128 @@ async function pushToSchoolGoogleDrive({ webhookUrl, secret, action = 'append', 
   return { ok: false, error: lastError };
 }
 
-function computeClassAnalytics(allRecords, filterClass = '') {
+async function backupUsersToDriveSilently(users) {
+  try {
+    const cfg = await loadServerConfig();
+    if (!cfg.gdriveWebhookUrl) return { ok: false, skipped: true };
+    return await pushToSchoolGoogleDrive({
+      webhookUrl: cfg.gdriveWebhookUrl,
+      secret: cfg.gdriveSecret,
+      action: 'save_users',
+      users
+    });
+  } catch {
+    return { ok: false };
+  }
+}
+
+async function bootstrapFromDriveIfNeeded() {
+  try {
+    const cfg = await loadServerConfig();
+    if (!cfg.gdriveWebhookUrl) {
+      await ensureEnvTeacherExists();
+      return;
+    }
+    let hasLocalUsers = false;
+    try {
+      await fs.access(USERS_FILE);
+      hasLocalUsers = true;
+    } catch {
+      hasLocalUsers = false;
+    }
+    if (!hasLocalUsers) {
+      const restored = await pushToSchoolGoogleDrive({
+        webhookUrl: cfg.gdriveWebhookUrl,
+        secret: cfg.gdriveSecret,
+        action: 'load_state'
+      });
+      if (restored.ok) {
+        if (Array.isArray(restored.users) && restored.users.length > 0) {
+          await saveUsers(restored.users);
+          console.log(`[Drive Restore] Restored ${restored.users.length} accounts from School Google Drive.`);
+        }
+        if (Array.isArray(restored.records) && restored.records.length > 0) {
+          await saveClassRecords(restored.records);
+          console.log(`[Drive Restore] Restored ${restored.records.length} records from School Google Drive.`);
+        }
+      }
+    }
+  } catch (err) {
+    console.warn('[Drive Restore] Skipped:', err.message);
+  }
+  await ensureEnvTeacherExists();
+}
+
+function computeClassAnalytics(allRecords, filterClass = '', filterStudent = '') {
   const classes = Array.from(new Set(allRecords.map(r => r.className || '未填班別'))).sort();
-  const filtered = filterClass && filterClass !== 'all'
+  let filtered = filterClass && filterClass !== 'all'
     ? allRecords.filter(r => (r.className || '未填班別') === filterClass)
     : allRecords;
 
+  const qStu = String(filterStudent || '').trim().toLowerCase();
+  if (qStu) {
+    filtered = filtered.filter(r =>
+      String(r.studentName || '').toLowerCase().includes(qStu) ||
+      String(r.username || '').toLowerCase().includes(qStu) ||
+      String(r.studentNo || '').toLowerCase().includes(qStu)
+    );
+  }
+
   const totalSubmissions = filtered.length;
-  const studentKeys = new Set(
-    filtered.map(r => `${r.className || ''}|${r.studentNo || ''}|${r.studentName || '匿名學生'}`)
-  );
+  const studentMap = new Map();
+
+  for (const r of filtered) {
+    const sKey = r.username || `${r.className || ''}|${r.studentNo || ''}|${r.studentName || '匿名學生'}`;
+    const cur = studentMap.get(sKey) || {
+      username: r.username || '',
+      className: r.className || '未填班別',
+      studentNo: r.studentNo || '',
+      studentName: r.studentName || '匿名學生',
+      attempts: 0,
+      totalPct: 0,
+      passCount: 0,
+      topicScores: {},
+      lastActiveAt: r.createdAt || ''
+    };
+    cur.attempts++;
+    cur.totalPct += Number(r.percentage || 0);
+    if (Number(r.percentage || 0) >= 80) cur.passCount++;
+    const tName = r.topicName || '中學數學（必修部分）';
+    const ts = cur.topicScores[tName] || { sum: 0, n: 0 };
+    ts.sum += Number(r.percentage || 0);
+    ts.n++;
+    cur.topicScores[tName] = ts;
+    if (r.createdAt && (!cur.lastActiveAt || r.createdAt > cur.lastActiveAt)) {
+      cur.lastActiveAt = r.createdAt;
+    }
+    studentMap.set(sKey, cur);
+  }
+
+  const studentStats = Array.from(studentMap.values())
+    .map(s => {
+      const weakest = Object.entries(s.topicScores)
+        .map(([k, v]) => ({ k, avg: v.sum / v.n }))
+        .sort((a, b) => a.avg - b.avg)[0];
+      return {
+        username: s.username,
+        className: s.className,
+        studentNo: s.studentNo,
+        studentName: s.studentName,
+        attempts: s.attempts,
+        avgPct: Math.round((s.totalPct / s.attempts) * 10) / 10,
+        passRate: Math.round((s.passCount / s.attempts) * 1000) / 10,
+        weakestTopic: weakest ? weakest.k : '—',
+        lastActiveAt: s.lastActiveAt
+      };
+    })
+    .sort((a, b) => a.className.localeCompare(b.className) || String(a.studentNo).localeCompare(String(b.studentNo), undefined, { numeric: true }));
+
   const avgPct = totalSubmissions > 0
     ? Math.round((filtered.reduce((s, r) => s + Number(r.percentage || 0), 0) / totalSubmissions) * 10) / 10
     : 0;
   const passCount = filtered.filter(r => Number(r.percentage || 0) >= 80).length;
   const passRate = totalSubmissions > 0 ? Math.round((passCount / totalSubmissions) * 1000) / 10 : 0;
 
-  // Error tag frequency
   const errMap = new Map();
   for (const r of filtered) {
     const tags = Array.isArray(r.errorTags) ? r.errorTags : [];
@@ -909,7 +1218,6 @@ function computeClassAnalytics(allRecords, filterClass = '') {
     .sort((a, b) => b.count - a.count)
     .slice(0, 10);
 
-  // Topic mastery breakdown
   const topicMap = new Map();
   for (const r of filtered) {
     const key = r.topicName || '中學數學（必修部分）';
@@ -940,13 +1248,14 @@ function computeClassAnalytics(allRecords, filterClass = '') {
   return {
     classes,
     totalSubmissions,
-    uniqueStudents: studentKeys.size,
+    uniqueStudents: studentStats.length,
     avgPct,
     passRate,
     unsyncedCount,
     errorStats,
     topicStats,
-    recentRecords: filtered.slice(0, 80)
+    studentStats,
+    recentRecords: filtered.slice(0, 100)
   };
 }
 
@@ -958,43 +1267,17 @@ function escapeCsvCell(val) {
 
 function buildCsvContent(records) {
   const headers = [
-    '紀錄ID',
-    '提交時間',
-    '班別',
-    '學號',
-    '學生姓名',
-    '課題',
-    '題目名稱',
-    '練習輪次',
-    '評改方式',
-    '得分',
-    '滿分',
-    '得分率(%)',
-    '錯因標籤',
-    '錯處診斷',
-    '下步重點',
-    '已同步GoogleDrive'
+    '紀錄ID', '提交時間', '班別', '學號', '學生姓名', '登入帳號', '課題', '題目名稱',
+    '練習輪次', '評改方式', '得分', '滿分', '得分率(%)', '錯因標籤', '錯處診斷', '下步重點', '已同步GoogleDrive'
   ];
   const rows = records.map(r => [
-    r.id,
-    r.createdAt,
-    r.className || '未填班別',
-    r.studentNo || '',
-    r.studentName || '匿名學生',
-    r.topicName || '',
-    r.questionTitle || '',
-    r.roundLabel || '原題',
-    r.gradingMethod || 'AI 改卷',
-    r.scoreEarned ?? 0,
-    r.maxMarks ?? 5,
-    r.percentage ?? 0,
+    r.id, r.createdAt, r.className || '未填班別', r.studentNo || '', r.studentName || '匿名學生', r.username || '',
+    r.topicName || '', r.questionTitle || '', r.roundLabel || '原題', r.gradingMethod || 'AI 改卷',
+    r.scoreEarned ?? 0, r.maxMarks ?? 5, r.percentage ?? 0,
     Array.isArray(r.errorTags) ? r.errorTags.join('、') : '',
-    r.errorDiagnosis || '',
-    r.nextPracticeFocus || '',
-    r.syncedToDrive ? '是' : '否'
+    r.errorDiagnosis || '', r.nextPracticeFocus || '', r.syncedToDrive ? '是' : '否'
   ]);
   const lines = [headers, ...rows].map(row => row.map(escapeCsvCell).join(','));
-  // Add UTF-8 BOM so Microsoft Excel displays Traditional Chinese cleanly
   return '\uFEFF' + lines.join('\r\n');
 }
 
@@ -1004,191 +1287,536 @@ const server = http.createServer(async (req, res) => {
     const reqUrl = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
     const pathname = decodeURIComponent(reqUrl.pathname);
 
-    // API: Status
-    if (pathname === '/api/status' && req.method === 'GET') {
+    // Public Info (for Login Screen branding)
+    if (pathname === '/api/public-info' && req.method === 'GET') {
       const cfg = await loadServerConfig();
-      return sendJson(res, 200, buildStatusPayload(cfg));
+      const users = await loadUsers();
+      const hasDemoStudent = users.some(u => u.role === 'student' && u.username === 'demo' && u.active !== false);
+      return sendJson(res, 200, {
+        ok: true,
+        schoolName: cfg.schoolName || '',
+        hasDemoStudent
+      });
     }
 
-    // API: Save Server Config
-    if (pathname === '/api/config' && req.method === 'POST') {
+    // Auth: Login
+    if (pathname === '/api/auth/login' && req.method === 'POST') {
       const body = await readJsonBody(req);
-      const saved = await saveServerConfig(body);
-      return sendJson(res, 200, buildStatusPayload(saved));
+      const username = normalizeUsername(body.username);
+      const password = String(body.password || '');
+      const expectedRole = body.role === 'teacher' ? 'teacher' : (body.role === 'student' ? 'student' : '');
+
+      if (!username || !password) {
+        return sendJson(res, 400, { ok: false, error: '請輸入登入帳號及密碼。' });
+      }
+
+      const users = await loadUsers();
+      const user = users.find(u => u.username === username);
+      if (!user || !verifyPassword(password, user.passwordHash)) {
+        return sendJson(res, 401, { ok: false, error: '登入帳號或密碼不正確，請重新檢查。' });
+      }
+      if (user.active === false) {
+        return sendJson(res, 403, { ok: false, error: '此學生帳戶已被教師停用，請聯絡數學科老師。' });
+      }
+      if (expectedRole && user.role !== expectedRole) {
+        return sendJson(res, 403, {
+          ok: false,
+          error: user.role === 'teacher' ? '此為教師帳號，請切換至「教師登入」。' : '此為學生帳號，請切換至「學生登入」。'
+        });
+      }
+
+      const cfg = await loadServerConfig();
+      const token = signSessionToken(user, cfg.sessionSecret);
+      const eff = await resolveEffectiveConfig({}, false);
+      return sendJson(res, 200, {
+        ok: true,
+        token,
+        user: sanitizeUser(user),
+        schoolName: cfg.schoolName || '',
+        aiReady: eff.hasKey,
+        aiModel: eff.provider === 'openai' ? eff.openaiModel : eff.geminiModel,
+        hasGdriveWebhook: Boolean(cfg.gdriveWebhookUrl)
+      });
     }
 
-    // API: Save a graded record (AI or Self-Check) + optional School Google Drive sync
-    if (pathname === '/api/records' && req.method === 'POST') {
-      const body = await readJsonBody(req);
-      const cfg = await resolveEffectiveConfig(body.clientConfig || {});
+    // Auth: Session check
+    if (pathname === '/api/auth/me' && req.method === 'GET') {
+      const user = await authenticateRequest(req);
+      if (!user) return sendJson(res, 401, { ok: false, error: '未登入或登入已逾時' });
+      const cfg = await loadServerConfig();
+      const eff = await resolveEffectiveConfig({}, false);
+      return sendJson(res, 200, {
+        ok: true,
+        user: sanitizeUser(user),
+        schoolName: cfg.schoolName || '',
+        aiReady: eff.hasKey,
+        aiModel: eff.provider === 'openai' ? eff.openaiModel : eff.geminiModel,
+        hasGdriveWebhook: Boolean(cfg.gdriveWebhookUrl)
+      });
+    }
 
-      const record = {
-        id: body.id || `rec-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-        createdAt: body.createdAt || new Date().toISOString(),
-        className: String(body.className || '').trim() || '未填班別',
-        studentNo: String(body.studentNo || '').trim(),
-        studentName: String(body.studentName || '').trim() || '匿名學生',
-        topicName: String(body.topicName || '中學數學（必修部分）').trim(),
-        questionTitle: String(body.questionTitle || '').trim(),
-        roundLabel: String(body.roundLabel || '原題').trim(),
-        gradingMethod: String(body.gradingMethod || 'AI 改卷').trim(),
-        scoreEarned: Number(body.scoreEarned ?? 0),
-        maxMarks: Number(body.maxMarks ?? 5),
-        percentage: Number(body.percentage ?? 0),
-        errorTags: Array.isArray(body.errorTags) ? body.errorTags : [],
-        errorDiagnosis: String(body.errorDiagnosis || '').trim(),
-        nextPracticeFocus: String(body.nextPracticeFocus || '').trim(),
-        questionSnippet: String(body.questionSnippet || '').slice(0, 200),
-        syncedToDrive: false
+    // Auth: Change own password
+    if (pathname === '/api/auth/change-password' && req.method === 'POST') {
+      const user = await authenticateRequest(req);
+      if (!user) return sendJson(res, 401, { ok: false, error: '請先登入帳戶。' });
+      const body = await readJsonBody(req);
+      const oldPassword = String(body.oldPassword || '');
+      const newPassword = String(body.newPassword || '').trim();
+      if (!verifyPassword(oldPassword, user.passwordHash)) {
+        return sendJson(res, 400, { ok: false, error: '原密碼不正確。' });
+      }
+      if (newPassword.length < 4) {
+        return sendJson(res, 400, { ok: false, error: '新密碼長度至少需為 4 個字元。' });
+      }
+      const users = await loadUsers();
+      const target = users.find(u => u.id === user.id);
+      if (!target) return sendJson(res, 404, { ok: false, error: '找不到帳戶。' });
+      target.passwordHash = hashPassword(newPassword);
+      await saveUsers(users);
+      backupUsersToDriveSilently(users);
+      return sendJson(res, 200, { ok: true, message: '密碼已成功更新！' });
+    }
+
+    // ===== PROTECTED APIs: REQUIRE AUTH =====
+    if (pathname.startsWith('/api/')) {
+      const currentUser = await authenticateRequest(req);
+      if (!currentUser) {
+        return sendJson(res, 401, { ok: false, error: '請先登入教師或學生帳戶再繼續操作。' });
+      }
+      const isTeacher = currentUser.role === 'teacher';
+
+      // Teacher-only guard helper
+      const denyIfNotTeacher = () => {
+        if (!isTeacher) {
+          sendJson(res, 403, { ok: false, error: '權限不足，此功能僅限教師帳戶使用。' });
+          return true;
+        }
+        return false;
       };
 
-      let driveSync = { ok: false, skipped: true };
-      if (cfg.gdriveWebhookUrl && cfg.gdriveAutoSync) {
-        const drivePayloadRec = cfg.gdriveIncludeImages && Array.isArray(body.images)
-          ? { ...record, images: body.images.slice(0, 2) }
-          : record;
-        driveSync = await pushToSchoolGoogleDrive({
+      // Teacher: Server Status & Config
+      if (pathname === '/api/status' && req.method === 'GET') {
+        if (denyIfNotTeacher()) return;
+        const cfg = await loadServerConfig();
+        return sendJson(res, 200, buildStatusPayload(cfg));
+      }
+
+      if (pathname === '/api/config' && req.method === 'POST') {
+        if (denyIfNotTeacher()) return;
+        const body = await readJsonBody(req);
+        const saved = await saveServerConfig(body);
+        return sendJson(res, 200, buildStatusPayload(saved));
+      }
+
+      // Teacher: Student Account Management
+      if (pathname === '/api/teacher/students' && req.method === 'GET') {
+        if (denyIfNotTeacher()) return;
+        const users = await loadUsers();
+        const records = await loadClassRecords();
+        const recByUser = new Map();
+        for (const r of records) {
+          const k = r.username || `${r.className}|${r.studentNo}|${r.studentName}`;
+          const cur = recByUser.get(k) || { attempts: 0, totalPct: 0 };
+          cur.attempts++;
+          cur.totalPct += Number(r.percentage || 0);
+          recByUser.set(k, cur);
+        }
+        const students = users
+          .filter(u => u.role === 'student')
+          .map(u => {
+            const st = recByUser.get(u.username) || recByUser.get(`${u.className}|${u.studentNo}|${u.studentName}`) || { attempts: 0, totalPct: 0 };
+            return {
+              ...sanitizeUser(u),
+              attempts: st.attempts,
+              avgPct: st.attempts ? Math.round((st.totalPct / st.attempts) * 10) / 10 : null
+            };
+          })
+          .sort((a, b) => a.className.localeCompare(b.className) || String(a.studentNo).localeCompare(String(b.studentNo), undefined, { numeric: true }));
+        return sendJson(res, 200, { ok: true, students });
+      }
+
+      if (pathname === '/api/teacher/students' && req.method === 'POST') {
+        if (denyIfNotTeacher()) return;
+        const body = await readJsonBody(req);
+        const className = normalizeClassName(body.className);
+        const studentNo = String(body.studentNo || '').trim();
+        const studentName = String(body.studentName || '').trim();
+        const rawUser = body.username || `${className.toLowerCase()}${studentNo.padStart(2, '0')}`;
+        const username = normalizeUsername(rawUser);
+        const password = String(body.password || '123456').trim();
+
+        if (!className || !studentName || !username) {
+          return sendJson(res, 400, { ok: false, error: '請填寫班別、學生姓名及登入帳號。' });
+        }
+        if (password.length < 4) {
+          return sendJson(res, 400, { ok: false, error: '初始密碼至少需要 4 個字元。' });
+        }
+
+        const users = await loadUsers();
+        if (users.some(u => u.username === username)) {
+          return sendJson(res, 409, { ok: false, error: `登入帳號「${username}」已被使用，請改用其他帳號。` });
+        }
+
+        const newStu = {
+          id: `stu-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+          role: 'student',
+          username,
+          className,
+          studentNo,
+          studentName,
+          passwordHash: hashPassword(password),
+          active: true,
+          createdAt: new Date().toISOString()
+        };
+        users.push(newStu);
+        await saveUsers(users);
+        const driveBackup = await backupUsersToDriveSilently(users);
+        return sendJson(res, 200, { ok: true, student: sanitizeUser(newStu), initialPassword: password, driveBackup });
+      }
+
+      if (pathname === '/api/teacher/students/bulk' && req.method === 'POST') {
+        if (denyIfNotTeacher()) return;
+        const body = await readJsonBody(req);
+        const rawText = String(body.linesText || '').trim();
+        const defaultPass = String(body.defaultPassword || '123456').trim() || '123456';
+        if (!rawText) {
+          return sendJson(res, 400, { ok: false, error: '請貼上學生名單（每行格式：班別, 學號, 姓名）。' });
+        }
+
+        const users = await loadUsers();
+        const existingSet = new Set(users.map(u => u.username));
+        const created = [];
+        const skipped = [];
+
+        const lines = rawText.split(/\r?\n/).map(l => l.trim()).filter(Boolean);
+        for (const line of lines) {
+          // Support comma, tab (Excel copy-paste!), or Chinese comma
+          const cols = line.split(/[\t,，]+/).map(c => c.trim());
+          if (cols.length < 2) continue;
+          // Skip header line
+          if (/班別|class/i.test(cols[0]) && /姓名|name|學號/i.test(cols.join(' '))) continue;
+
+          const className = normalizeClassName(cols[0]);
+          const studentNo = cols.length >= 3 ? cols[1] : '';
+          const studentName = cols.length >= 3 ? cols[2] : cols[1];
+          const customUsername = cols[3] ? normalizeUsername(cols[3]) : '';
+          const customPass = cols[4] ? cols[4].trim() : defaultPass;
+
+          if (!className || !studentName) {
+            skipped.push(`${line}（缺少班別或姓名）`);
+            continue;
+          }
+
+          let baseUser = customUsername || normalizeUsername(`${className}${String(studentNo || '').padStart(2, '0')}`);
+          if (!baseUser) baseUser = normalizeUsername(`s${Date.now().toString().slice(-5)}`);
+          let username = baseUser;
+          let suffix = 1;
+          while (existingSet.has(username)) {
+            if (customUsername) {
+              skipped.push(`${studentName}（帳號 ${customUsername} 已存在）`);
+              username = '';
+              break;
+            }
+            username = `${baseUser}_${suffix++}`;
+          }
+          if (!username) continue;
+
+          existingSet.add(username);
+          const stu = {
+            id: `stu-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+            role: 'student',
+            username,
+            className,
+            studentNo,
+            studentName,
+            passwordHash: hashPassword(customPass),
+            active: true,
+            createdAt: new Date().toISOString()
+          };
+          users.push(stu);
+          created.push({ ...sanitizeUser(stu), initialPassword: customPass });
+        }
+
+        if (created.length > 0) {
+          await saveUsers(users);
+          await backupUsersToDriveSilently(users);
+        }
+
+        return sendJson(res, 200, { ok: true, created, skipped });
+      }
+
+      if (pathname === '/api/teacher/students/update' && req.method === 'POST') {
+        if (denyIfNotTeacher()) return;
+        const body = await readJsonBody(req);
+        const users = await loadUsers();
+        const idx = users.findIndex(u => u.id === body.id && u.role === 'student');
+        if (idx === -1) {
+          return sendJson(res, 404, { ok: false, error: '找不到該學生帳戶。' });
+        }
+
+        if (body.action === 'delete') {
+          users.splice(idx, 1);
+          await saveUsers(users);
+          await backupUsersToDriveSilently(users);
+          return sendJson(res, 200, { ok: true, deleted: true });
+        }
+
+        const stu = users[idx];
+        if (body.action === 'reset-password') {
+          const newPass = String(body.newPassword || '123456').trim();
+          if (newPass.length < 4) return sendJson(res, 400, { ok: false, error: '密碼至少需 4 個字元。' });
+          stu.passwordHash = hashPassword(newPass);
+        }
+        if (body.action === 'toggle-active') {
+          stu.active = stu.active === false;
+        }
+        if (body.className !== undefined) stu.className = normalizeClassName(body.className);
+        if (body.studentNo !== undefined) stu.studentNo = String(body.studentNo).trim();
+        if (body.studentName !== undefined) stu.studentName = String(body.studentName).trim();
+
+        await saveUsers(users);
+        await backupUsersToDriveSilently(users);
+        return sendJson(res, 200, { ok: true, student: sanitizeUser(stu) });
+      }
+
+      if (pathname === '/api/teacher/students/sync-drive' && req.method === 'POST') {
+        if (denyIfNotTeacher()) return;
+        const body = await readJsonBody(req);
+        const cfg = await loadServerConfig();
+        if (!cfg.gdriveWebhookUrl) {
+          return sendJson(res, 400, { ok: false, error: '請先於「系統設定 > 學校 Google Drive 同步」填入 Web App 網址。' });
+        }
+        if (body.direction === 'restore') {
+          const restored = await pushToSchoolGoogleDrive({
+            webhookUrl: cfg.gdriveWebhookUrl,
+            secret: cfg.gdriveSecret,
+            action: 'load_state'
+          });
+          if (!restored.ok) return sendJson(res, 400, restored);
+          if (Array.isArray(restored.users) && restored.users.length > 0) {
+            await saveUsers(restored.users);
+            await ensureEnvTeacherExists();
+          }
+          if (Array.isArray(restored.records) && restored.records.length > 0) {
+            await saveClassRecords(restored.records);
+          }
+          return sendJson(res, 200, {
+            ok: true,
+            restoredUsers: restored.users?.length || 0,
+            restoredRecords: restored.records?.length || 0
+          });
+        }
+        const users = await loadUsers();
+        const saved = await pushToSchoolGoogleDrive({
           webhookUrl: cfg.gdriveWebhookUrl,
           secret: cfg.gdriveSecret,
-          action: 'append',
-          records: [drivePayloadRec]
+          action: 'save_users',
+          users
         });
-        if (driveSync.ok) {
-          record.syncedToDrive = true;
+        return sendJson(res, saved.ok ? 200 : 400, saved);
+      }
+
+      // Student / Teacher: Save graded record (student identity strictly enforced by server!)
+      if (pathname === '/api/records' && req.method === 'POST') {
+        const body = await readJsonBody(req);
+        const cfg = await resolveEffectiveConfig(body.clientConfig, isTeacher);
+
+        const record = {
+          id: body.id || `rec-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+          createdAt: body.createdAt || new Date().toISOString(),
+          userId: currentUser.id,
+          username: currentUser.username,
+          className: isTeacher ? (normalizeClassName(body.className) || '教師示範') : (currentUser.className || '未填班別'),
+          studentNo: isTeacher ? String(body.studentNo || '').trim() : (currentUser.studentNo || ''),
+          studentName: isTeacher ? (String(body.studentName || '').trim() || currentUser.studentName) : (currentUser.studentName || currentUser.username),
+          topicName: String(body.topicName || '中學數學（必修部分）').trim(),
+          questionTitle: String(body.questionTitle || '').trim(),
+          roundLabel: String(body.roundLabel || '原題').trim(),
+          gradingMethod: String(body.gradingMethod || 'AI 改卷').trim(),
+          scoreEarned: Number(body.scoreEarned ?? 0),
+          maxMarks: Number(body.maxMarks ?? 5),
+          percentage: Number(body.percentage ?? 0),
+          errorTags: Array.isArray(body.errorTags) ? body.errorTags : [],
+          errorDiagnosis: String(body.errorDiagnosis || '').trim(),
+          nextPracticeFocus: String(body.nextPracticeFocus || '').trim(),
+          questionSnippet: String(body.questionSnippet || '').slice(0, 200),
+          syncedToDrive: false
+        };
+
+        let driveSync = { ok: false, skipped: true };
+        if (cfg.gdriveWebhookUrl && cfg.gdriveAutoSync) {
+          const drivePayloadRec = cfg.gdriveIncludeImages && Array.isArray(body.images)
+            ? { ...record, images: body.images.slice(0, 2) }
+            : record;
+          driveSync = await pushToSchoolGoogleDrive({
+            webhookUrl: cfg.gdriveWebhookUrl,
+            secret: cfg.gdriveSecret,
+            action: 'append',
+            records: [drivePayloadRec]
+          });
+          if (driveSync.ok) {
+            record.syncedToDrive = true;
+          }
         }
+
+        const records = await loadClassRecords();
+        records.unshift(record);
+        await saveClassRecords(records);
+
+        return sendJson(res, 200, { ok: true, record, driveSync });
       }
 
-      const records = await loadClassRecords();
-      records.unshift(record);
-      await saveClassRecords(records);
-
-      return sendJson(res, 200, { ok: true, record, driveSync });
-    }
-
-    // API: Class Analytics
-    if (pathname === '/api/analytics' && req.method === 'GET') {
-      const filterClass = reqUrl.searchParams.get('className') || '';
-      const records = await loadClassRecords();
-      const analytics = computeClassAnalytics(records, filterClass);
-      return sendJson(res, 200, { ok: true, analytics });
-    }
-
-    // API: Export Class Analytics CSV (Excel UTF-8 BOM)
-    if (pathname === '/api/analytics/export.csv' && req.method === 'GET') {
-      const filterClass = reqUrl.searchParams.get('className') || '';
-      const records = await loadClassRecords();
-      const filtered = filterClass && filterClass !== 'all'
-        ? records.filter(r => (r.className || '未填班別') === filterClass)
-        : records;
-      const csv = buildCsvContent(filtered);
-      const dateStr = new Date().toISOString().slice(0, 10);
-      res.writeHead(200, {
-        'Content-Type': 'text/csv; charset=utf-8',
-        'Content-Disposition': `attachment; filename="math-class-analytics-${dateStr}.csv"`,
-        'Cache-Control': 'no-store'
-      });
-      return res.end(csv);
-    }
-
-    // API: Get School Google Drive Apps Script code
-    if (pathname === '/api/gdrive/script' && req.method === 'GET') {
-      const code = await fs.readFile(GDRIVE_SCRIPT_FILE, 'utf8');
-      return sendJson(res, 200, { ok: true, code });
-    }
-
-    // API: Test School Google Drive Webhook Connection
-    if (pathname === '/api/gdrive/test' && req.method === 'POST') {
-      const body = await readJsonBody(req);
-      const cfg = await resolveEffectiveConfig(body.clientConfig || {});
-      const webhookUrl = String(body.gdriveWebhookUrl || cfg.gdriveWebhookUrl || '').trim();
-      const secret = body.gdriveSecret !== undefined ? String(body.gdriveSecret).trim() : cfg.gdriveSecret;
-      if (!webhookUrl) {
-        return sendJson(res, 400, { ok: false, error: '請先貼上 Google Apps Script 網頁應用程式網址。' });
-      }
-      const result = await pushToSchoolGoogleDrive({ webhookUrl, secret, action: 'ping' });
-      return sendJson(res, result.ok ? 200 : 400, result);
-    }
-
-    // API: Sync all unsynced local records to School Google Drive
-    if (pathname === '/api/gdrive/sync-all' && req.method === 'POST') {
-      const body = await readJsonBody(req);
-      const cfg = await resolveEffectiveConfig(body.clientConfig || {});
-      const webhookUrl = String(body.gdriveWebhookUrl || cfg.gdriveWebhookUrl || '').trim();
-      const secret = body.gdriveSecret !== undefined ? String(body.gdriveSecret).trim() : cfg.gdriveSecret;
-      if (!webhookUrl) {
-        return sendJson(res, 400, { ok: false, error: '未設定學校 Google Drive 同步網址，請先於設定頁面填入。' });
-      }
-      const records = await loadClassRecords();
-      const unsynced = records.filter(r => !r.syncedToDrive);
-      const batch = unsynced.length > 0 ? unsynced : records.slice(0, 100);
-      if (batch.length === 0) {
-        return sendJson(res, 200, { ok: true, appended: 0, message: '目前暫無本地作答紀錄需要同步。' });
-      }
-      const result = await pushToSchoolGoogleDrive({ webhookUrl, secret, action: 'append', records: batch });
-      if (!result.ok) {
-        return sendJson(res, 400, result);
-      }
-      const syncedIds = new Set(batch.map(r => r.id));
-      for (const r of records) {
-        if (syncedIds.has(r.id)) r.syncedToDrive = true;
-      }
-      await saveClassRecords(records);
-      return sendJson(res, 200, { ok: true, ...result });
-    }
-
-    // API: Grade Submission
-    if (pathname === '/api/grade' && req.method === 'POST') {
-      const body = await readJsonBody(req);
-      const cfg = await resolveEffectiveConfig(body.clientConfig || {});
-
-      if (!body.questionText && (!Array.isArray(body.questionImages) || body.questionImages.length === 0)) {
-        return sendJson(res, 400, { error: '請先選擇一道題目、輸入題目內容，或上傳題目圖片。' });
-      }
-      if (
-        !body.studentAnswerText &&
-        !body.studentSteps &&
-        (!Array.isArray(body.studentImages) || body.studentImages.length === 0)
-      ) {
-        return sendJson(res, 400, { error: '請先輸入你的答案／解題步驟，或上傳手寫作答圖片。' });
+      // Personal records for logged-in student/teacher
+      if (pathname === '/api/my-records' && req.method === 'GET') {
+        const records = await loadClassRecords();
+        const mine = records.filter(r => r.username === currentUser.username || r.userId === currentUser.id).slice(0, 50);
+        return sendJson(res, 200, { ok: true, records: mine });
       }
 
-      if (cfg.hasKey) {
-        try {
-          const result = await gradeWithAI(cfg, body);
-          return sendJson(res, 200, { ok: true, result });
-        } catch (aiErr) {
-          const fallback = gradeWithDemoFallback(body);
-          fallback.aiWarning = `AI 連線暫時失敗（${String(aiErr.message || aiErr).slice(0, 120)}），已切換至示範評分模式。`;
-          return sendJson(res, 200, { ok: true, result: fallback });
+      // Teacher-only: Class Analytics
+      if (pathname === '/api/analytics' && req.method === 'GET') {
+        if (denyIfNotTeacher()) return;
+        const filterClass = reqUrl.searchParams.get('className') || '';
+        const filterStudent = reqUrl.searchParams.get('student') || '';
+        const records = await loadClassRecords();
+        const analytics = computeClassAnalytics(records, filterClass, filterStudent);
+        return sendJson(res, 200, { ok: true, analytics });
+      }
+
+      // Teacher-only: Export Class Analytics CSV
+      if (pathname === '/api/analytics/export.csv' && req.method === 'GET') {
+        if (denyIfNotTeacher()) return;
+        const filterClass = reqUrl.searchParams.get('className') || '';
+        const filterStudent = (reqUrl.searchParams.get('student') || '').trim().toLowerCase();
+        const records = await loadClassRecords();
+        let filtered = filterClass && filterClass !== 'all'
+          ? records.filter(r => (r.className || '未填班別') === filterClass)
+          : records;
+        if (filterStudent) {
+          filtered = filtered.filter(r =>
+            String(r.studentName || '').toLowerCase().includes(filterStudent) ||
+            String(r.username || '').toLowerCase().includes(filterStudent)
+          );
         }
+        const csv = buildCsvContent(filtered);
+        const dateStr = new Date().toISOString().slice(0, 10);
+        res.writeHead(200, {
+          'Content-Type': 'text/csv; charset=utf-8',
+          'Content-Disposition': `attachment; filename="math-class-analytics-${dateStr}.csv"`,
+          'Cache-Control': 'no-store'
+        });
+        return res.end(csv);
       }
 
-      const demoResult = gradeWithDemoFallback(body);
-      return sendJson(res, 200, { ok: true, result: demoResult });
-    }
-
-    // API: Generate Similar Question (+ Pass 2 Verification)
-    if (pathname === '/api/generate-similar' && req.method === 'POST') {
-      const body = await readJsonBody(req);
-      const cfg = await resolveEffectiveConfig(body.clientConfig || {});
-
-      if (!body.originalQuestion) {
-        return sendJson(res, 400, { error: '缺少原題內容，未能生成類似題目。' });
+      // Teacher-only: Google Drive Script & Sync endpoints
+      if (pathname === '/api/gdrive/script' && req.method === 'GET') {
+        if (denyIfNotTeacher()) return;
+        const code = await fs.readFile(GDRIVE_SCRIPT_FILE, 'utf8');
+        return sendJson(res, 200, { ok: true, code });
       }
 
-      if (cfg.hasKey) {
-        try {
-          const generated = await generateSimilarWithAI(cfg, body);
-          return sendJson(res, 200, { ok: true, ...generated });
-        } catch (aiErr) {
-          const fallback = generateParametricFallback(body);
-          fallback.aiWarning = `AI 生成暫時失敗（${String(aiErr.message || aiErr).slice(0, 120)}），已改用內置參數化數學引擎出題。`;
-          return sendJson(res, 200, { ok: true, ...fallback });
+      if (pathname === '/api/gdrive/test' && req.method === 'POST') {
+        if (denyIfNotTeacher()) return;
+        const body = await readJsonBody(req);
+        const cfg = await resolveEffectiveConfig(body.clientConfig, true);
+        const webhookUrl = String(body.gdriveWebhookUrl || cfg.gdriveWebhookUrl || '').trim();
+        const secret = body.gdriveSecret !== undefined ? String(body.gdriveSecret).trim() : cfg.gdriveSecret;
+        if (!webhookUrl) {
+          return sendJson(res, 400, { ok: false, error: '請先貼上 Google Apps Script 網頁應用程式網址。' });
         }
+        const result = await pushToSchoolGoogleDrive({ webhookUrl, secret, action: 'ping' });
+        return sendJson(res, result.ok ? 200 : 400, result);
       }
 
-      const fallback = generateParametricFallback(body);
-      return sendJson(res, 200, { ok: true, ...fallback });
+      if (pathname === '/api/gdrive/sync-all' && req.method === 'POST') {
+        if (denyIfNotTeacher()) return;
+        const body = await readJsonBody(req);
+        const cfg = await resolveEffectiveConfig(body.clientConfig, true);
+        const webhookUrl = String(body.gdriveWebhookUrl || cfg.gdriveWebhookUrl || '').trim();
+        const secret = body.gdriveSecret !== undefined ? String(body.gdriveSecret).trim() : cfg.gdriveSecret;
+        if (!webhookUrl) {
+          return sendJson(res, 400, { ok: false, error: '未設定學校 Google Drive 同步網址，請先於設定頁面填入。' });
+        }
+        const records = await loadClassRecords();
+        const unsynced = records.filter(r => !r.syncedToDrive);
+        const batch = unsynced.length > 0 ? unsynced : records.slice(0, 100);
+        if (batch.length === 0) {
+          return sendJson(res, 200, { ok: true, appended: 0, message: '目前暫無本地作答紀錄需要同步。' });
+        }
+        const result = await pushToSchoolGoogleDrive({ webhookUrl, secret, action: 'append', records: batch });
+        if (!result.ok) {
+          return sendJson(res, 400, result);
+        }
+        const syncedIds = new Set(batch.map(r => r.id));
+        for (const r of records) {
+          if (syncedIds.has(r.id)) r.syncedToDrive = true;
+        }
+        await saveClassRecords(records);
+        return sendJson(res, 200, { ok: true, ...result });
+      }
+
+      // Auth-required + Rate-limited: Grade Submission
+      if (pathname === '/api/grade' && req.method === 'POST') {
+        const limit = checkAiRateLimit(currentUser, req);
+        if (!limit.ok) return sendJson(res, 429, { ok: false, error: limit.error });
+
+        const body = await readJsonBody(req);
+        const cfg = await resolveEffectiveConfig(body.clientConfig, isTeacher);
+
+        if (!body.questionText && (!Array.isArray(body.questionImages) || body.questionImages.length === 0)) {
+          return sendJson(res, 400, { error: '請先選擇一道題目、輸入題目內容，或上傳題目圖片。' });
+        }
+        if (
+          !body.studentAnswerText &&
+          !body.studentSteps &&
+          (!Array.isArray(body.studentImages) || body.studentImages.length === 0)
+        ) {
+          return sendJson(res, 400, { error: '請先輸入你的答案／解題步驟，或上傳手寫作答圖片。' });
+        }
+
+        if (cfg.hasKey) {
+          try {
+            const result = await gradeWithAI(cfg, body);
+            return sendJson(res, 200, { ok: true, result });
+          } catch (aiErr) {
+            const fallback = gradeWithDemoFallback(body);
+            fallback.aiWarning = `AI 連線暫時失敗（${String(aiErr.message || aiErr).slice(0, 120)}），已切換至示範評分模式。`;
+            return sendJson(res, 200, { ok: true, result: fallback });
+          }
+        }
+
+        const demoResult = gradeWithDemoFallback(body);
+        return sendJson(res, 200, { ok: true, result: demoResult });
+      }
+
+      // Auth-required + Rate-limited: Generate Similar Question
+      if (pathname === '/api/generate-similar' && req.method === 'POST') {
+        const limit = checkAiRateLimit(currentUser, req);
+        if (!limit.ok) return sendJson(res, 429, { ok: false, error: limit.error });
+
+        const body = await readJsonBody(req);
+        const cfg = await resolveEffectiveConfig(body.clientConfig, isTeacher);
+
+        if (!body.originalQuestion) {
+          return sendJson(res, 400, { error: '缺少原題內容，未能生成類似題目。' });
+        }
+
+        if (cfg.hasKey) {
+          try {
+            const generated = await generateSimilarWithAI(cfg, body);
+            return sendJson(res, 200, { ok: true, ...generated });
+          } catch (aiErr) {
+            const fallback = generateParametricFallback(body);
+            fallback.aiWarning = `AI 生成暫時失敗（${String(aiErr.message || aiErr).slice(0, 120)}），已改用內置參數化數學引擎出題。`;
+            return sendJson(res, 200, { ok: true, ...fallback });
+          }
+        }
+
+        const fallback = generateParametricFallback(body);
+        return sendJson(res, 200, { ok: true, ...fallback });
+      }
+
+      return sendJson(res, 404, { ok: false, error: '找不到對應的 API 路徑' });
     }
 
     // Static files
@@ -1218,6 +1846,9 @@ const server = http.createServer(async (req, res) => {
   }
 });
 
-server.listen(PORT, '0.0.0.0', () => {
-  console.log(`HK Secondary Math AI Grader running at http://localhost:${PORT}`);
+bootstrapFromDriveIfNeeded().then(() => {
+  server.listen(PORT, '0.0.0.0', () => {
+    console.log(`HK Secondary Math AI Grader running at http://localhost:${PORT}`);
+  });
 });
+

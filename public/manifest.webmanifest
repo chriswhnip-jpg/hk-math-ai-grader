@@ -1,0 +1,17 @@
+{
+  "name": "數理閱卷室 · 中學數學必修 AI 改卷與類題工具",
+  "short_name": "數理閱卷室",
+  "description": "香港中學數學（必修部分）AI 改卷、自對計分、雙重驗算類題練習與錯題本",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#f7f5f0",
+  "theme_color": "#17202a",
+  "icons": [
+    {
+      "src": "/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}

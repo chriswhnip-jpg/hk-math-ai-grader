@@ -6,12 +6,19 @@ import {
   parseRubricItems
 } from './curriculum.js';
 
-const STORAGE_CONFIG_KEY = 'hk_math_ai_grader_config_v1';
-const STORAGE_HISTORY_KEY = 'hk_math_ai_grader_history_v1';
-const STORAGE_STUDENT_KEY = 'hk_math_ai_grader_student_v1';
+const STORAGE_TOKEN_KEY = 'hk_math_ai_grader_token_v2';
+const STORAGE_HISTORY_PREFIX = 'hk_math_ai_grader_history_v2_';
 
 // ================= APPLICATION STATE =================
 const state = {
+  token: localStorage.getItem(STORAGE_TOKEN_KEY) || '',
+  user: null, // { id, role, username, className, studentNo, studentName }
+  schoolName: '',
+  aiReady: false,
+  aiModel: '',
+  hasGdriveWebhook: false,
+  loginRole: 'student',
+
   mode: 'bank', // 'bank' | 'custom' | 'generated'
   gradingMode: 'ai', // 'ai' | 'self'
   filterLevel: 'all',
@@ -24,32 +31,56 @@ const state = {
   isGrading: false,
   isGenerating: false,
   serverStatus: null,
-  clientConfig: loadClientConfig(),
-  studentProfile: loadStudentProfile(),
-  history: loadHistory(),
+  history: [],
+
   // Self-check state
   selfRubricItems: [],
   selfChecked: new Set(),
   selfErrorTags: new Set(),
-  // Practice chain: [{ label, question, result, driveSynced }]
+
+  // Practice chain
   chain: [],
   activeChainIndex: -1,
-  gasScriptCode: ''
+  gasScriptCode: '',
+
+  // Teacher student manager
+  studentsRoster: [],
+  lastBulkCreated: []
 };
 
 // ================= DOM REFERENCES =================
 const $ = id => document.getElementById(id);
 
 const els = {
+  // Login
+  loginScreen: $('login-screen'),
+  appMain: $('app-main'),
+  loginBrandTitle: $('login-brand-title'),
+  headerBrandTitle: $('header-brand-title'),
+  loginTabStudent: $('login-tab-student'),
+  loginTabTeacher: $('login-tab-teacher'),
+  loginUserLabel: $('login-user-label'),
+  loginForm: $('login-form'),
+  loginUsername: $('login-username'),
+  loginPassword: $('login-password'),
+  loginError: $('login-error'),
+  btnLoginSubmit: $('btn-login-submit'),
+  loginHintBox: $('login-hint-box'),
+
+  // Header & User bar
+  btnOpenStudents: $('btn-open-students'),
+  btnOpenAnalytics: $('btn-open-analytics'),
   btnOpenSettings: $('btn-open-settings'),
   aiStatusText: $('ai-status-text'),
-  btnOpenAnalytics: $('btn-open-analytics'),
   btnOpenHistory: $('btn-open-history'),
   historyCount: $('history-count'),
+  btnOpenPassword: $('btn-open-password'),
+  btnLogout: $('btn-logout'),
 
-  stuClass: $('stu-class'),
-  stuNo: $('stu-no'),
-  stuName: $('stu-name'),
+  userRoleChip: $('user-role-chip'),
+  userIdentityText: $('user-identity-text'),
+  userUsernameTag: $('user-username-tag'),
+  studentAiStatus: $('student-ai-status'),
   driveBarStatus: $('drive-bar-status'),
 
   chainBar: $('chain-bar'),
@@ -124,6 +155,32 @@ const els = {
   finalAnswerBar: $('final-answer-bar'),
   similarFocusText: $('similar-focus-text'),
 
+  // Teacher: Students modal
+  studentsModal: $('students-modal'),
+  btnCloseStudents: $('btn-close-students'),
+  btnDoneStudents: $('btn-done-students'),
+  tabStuSingle: $('tab-stu-single'),
+  tabStuBulk: $('tab-stu-bulk'),
+  panelStuSingle: $('panel-stu-single'),
+  panelStuBulk: $('panel-stu-bulk'),
+  stuNotice: $('stu-notice'),
+  formAddStudent: $('form-add-student'),
+  newStuClass: $('new-stu-class'),
+  newStuNo: $('new-stu-no'),
+  newStuName: $('new-stu-name'),
+  newStuUser: $('new-stu-user'),
+  newStuPass: $('new-stu-pass'),
+  stuFilterClass: $('stu-filter-class'),
+  stuSearchInput: $('stu-search-input'),
+  btnBackupUsersDrive: $('btn-backup-users-drive'),
+  btnRestoreUsersDrive: $('btn-restore-users-drive'),
+  studentsTbody: $('students-tbody'),
+  bulkStuText: $('bulk-stu-text'),
+  bulkDefaultPass: $('bulk-default-pass'),
+  btnDownloadBulkCsv: $('btn-download-bulk-csv'),
+  btnRunBulkImport: $('btn-run-bulk-import'),
+
+  // Teacher: Settings modal
   settingsModal: $('settings-modal'),
   btnCloseSettings: $('btn-close-settings'),
   btnCancelSettings: $('btn-cancel-settings'),
@@ -132,6 +189,7 @@ const els = {
   tabCfgGdrive: $('tab-cfg-gdrive'),
   panelCfgAi: $('panel-cfg-ai'),
   panelCfgGdrive: $('panel-cfg-gdrive'),
+  cfgSchoolName: $('cfg-school-name'),
   cfgGeminiFields: $('cfg-gemini-fields'),
   cfgOpenaiFields: $('cfg-openai-fields'),
   cfgGeminiKey: $('cfg-gemini-key'),
@@ -147,14 +205,15 @@ const els = {
   btnCopyGas: $('btn-copy-gas'),
   gdriveTestResult: $('gdrive-test-result'),
   gasCodePreview: $('gas-code-preview'),
-  cfgSaveServer: $('cfg-save-server'),
   serverGeminiHint: $('server-gemini-hint'),
   serverOpenaiHint: $('server-openai-hint'),
 
+  // Teacher: Analytics modal
   analyticsModal: $('analytics-modal'),
   btnCloseAnalytics: $('btn-close-analytics'),
   btnDoneAnalytics: $('btn-done-analytics'),
   analyticsClassFilter: $('analytics-class-filter'),
+  analyticsStudentSearch: $('analytics-student-search'),
   btnSyncAllDrive: $('btn-sync-all-drive'),
   btnExportCsv: $('btn-export-csv'),
   analyticsSyncBanner: $('analytics-sync-banner'),
@@ -164,8 +223,20 @@ const els = {
   kpiPass: $('kpi-pass'),
   analyticsErrorBars: $('analytics-error-bars'),
   analyticsTopicTbody: $('analytics-topic-tbody'),
+  analyticsStudentTbody: $('analytics-student-tbody'),
   analyticsRecordsTbody: $('analytics-records-tbody'),
 
+  // Password modal
+  passwordModal: $('password-modal'),
+  btnClosePwd: $('btn-close-pwd'),
+  btnCancelPwd: $('btn-cancel-pwd'),
+  formChangePwd: $('form-change-pwd'),
+  pwdOld: $('pwd-old'),
+  pwdNew: $('pwd-new'),
+  pwdConfirm: $('pwd-confirm'),
+  pwdMsg: $('pwd-msg'),
+
+  // History drawer
   historyDrawer: $('history-drawer'),
   historyFilter: $('history-filter'),
   btnExportHistoryPdf: $('btn-export-history-pdf'),
@@ -177,78 +248,53 @@ const els = {
   printNotebook: $('print-notebook')
 };
 
-// ================= STORAGE HELPERS =================
-function loadClientConfig() {
-  const defaults = {
-    provider: 'gemini',
-    geminiApiKey: '',
-    geminiModel: 'gemini-2.5-flash',
-    openaiApiKey: '',
-    openaiBaseUrl: 'https://api.openai.com/v1',
-    openaiModel: 'gpt-4o-mini',
-    gdriveWebhookUrl: '',
-    gdriveSecret: '',
-    gdriveAutoSync: true,
-    gdriveIncludeImages: false
-  };
+// ================= AUTH & API FETCH =================
+async function parseJsonSafe(resp) {
+  const text = await resp.text();
   try {
-    const raw = localStorage.getItem(STORAGE_CONFIG_KEY);
-    return raw ? { ...defaults, ...JSON.parse(raw) } : defaults;
+    return text ? JSON.parse(text) : {};
   } catch {
-    return defaults;
+    throw new Error(`伺服器回應格式異常（HTTP ${resp.status}），請稍後再試。`);
   }
 }
 
-function saveClientConfig(cfg) {
-  state.clientConfig = cfg;
-  try {
-    localStorage.setItem(STORAGE_CONFIG_KEY, JSON.stringify(cfg));
-  } catch {
-    // ignore quota issues
+async function apiFetch(url, options = {}) {
+  const headers = { ...(options.headers || {}) };
+  if (state.token) {
+    headers.Authorization = `Bearer ${state.token}`;
   }
+  const resp = await fetch(url, { ...options, headers });
+  if (resp.status === 401 && !url.startsWith('/api/auth/login')) {
+    handleLogout('登入已逾時，請重新登入。');
+    throw new Error('登入已逾時，請重新登入。');
+  }
+  return resp;
 }
 
-function loadStudentProfile() {
-  try {
-    const raw = localStorage.getItem(STORAGE_STUDENT_KEY);
-    return raw ? JSON.parse(raw) : { className: '', studentNo: '', studentName: '' };
-  } catch {
-    return { className: '', studentNo: '', studentName: '' };
-  }
+function getHistoryStorageKey() {
+  return STORAGE_HISTORY_PREFIX + (state.user?.username || 'anon');
 }
 
-function saveStudentProfile() {
-  state.studentProfile = {
-    className: els.stuClass.value.trim(),
-    studentNo: els.stuNo.value.trim(),
-    studentName: els.stuName.value.trim()
-  };
+function loadUserHistory() {
   try {
-    localStorage.setItem(STORAGE_STUDENT_KEY, JSON.stringify(state.studentProfile));
+    const raw = localStorage.getItem(getHistoryStorageKey());
+    state.history = raw ? JSON.parse(raw) : [];
   } catch {
-    // ignore
+    state.history = [];
   }
+  els.historyCount.textContent = String(state.history.length);
 }
 
-function loadHistory() {
+function persistUserHistory() {
   try {
-    const raw = localStorage.getItem(STORAGE_HISTORY_KEY);
-    return raw ? JSON.parse(raw) : [];
-  } catch {
-    return [];
-  }
-}
-
-function persistHistory() {
-  try {
-    localStorage.setItem(STORAGE_HISTORY_KEY, JSON.stringify(state.history.slice(0, 40)));
+    localStorage.setItem(getHistoryStorageKey(), JSON.stringify(state.history.slice(0, 40)));
   } catch {
     // ignore
   }
   els.historyCount.textContent = String(state.history.length);
 }
 
-// ================= KATEX & SAFE HELPERS =================
+// ================= KATEX & ESCAPE =================
 function renderMath(el) {
   if (!el) return;
   const doRender = () => {
@@ -265,15 +311,12 @@ function renderMath(el) {
           strict: false
         });
       } catch {
-        // graceful fallback
+        // ignore
       }
     }
   };
-  if (typeof window.renderMathInElement === 'function') {
-    doRender();
-  } else {
-    setTimeout(doRender, 450);
-  }
+  if (typeof window.renderMathInElement === 'function') doRender();
+  else setTimeout(doRender, 450);
 }
 
 function escapeHtml(str = '') {
@@ -285,12 +328,184 @@ function escapeHtml(str = '') {
     .replace(/'/g, '&#39;');
 }
 
-async function parseJsonSafe(resp) {
-  const text = await resp.text();
+function escapeCsvCell(val) {
+  const s = String(val ?? '').replace(/\r?\n/g, ' ');
+  if (/[",]/.test(s)) return `"${s.replace(/"/g, '""')}"`;
+  return s;
+}
+
+function downloadBlob(blob, filename) {
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+// ================= LOGIN & ROLE UI =================
+function applyBrandName(schoolName) {
+  state.schoolName = schoolName || '';
+  const title = state.schoolName ? `${state.schoolName} · 數理閱卷室` : '數理閱卷室';
+  els.loginBrandTitle.textContent = title;
+  els.headerBrandTitle.textContent = title;
+  document.title = `${title} · 中學數學（必修部分）AI 改卷與類題練習工具`;
+}
+
+function setLoginRoleTab(role) {
+  state.loginRole = role;
+  const isTeacher = role === 'teacher';
+  els.loginTabStudent.classList.toggle('is-active', !isTeacher);
+  els.loginTabStudent.setAttribute('aria-selected', String(!isTeacher));
+  els.loginTabTeacher.classList.toggle('is-active', isTeacher);
+  els.loginTabTeacher.setAttribute('aria-selected', String(isTeacher));
+  els.loginUserLabel.textContent = isTeacher
+    ? '教師登入帳號（預設：teacher）'
+    : '學生登入帳號（由老師派發，例：4a01）';
+  els.loginUsername.placeholder = isTeacher ? 'teacher' : '例如 4a01 或 demo';
+  els.btnLoginSubmit.textContent = isTeacher ? '登入教師管理工作台' : '登入開始練習';
+  els.loginHintBox.innerHTML = isTeacher
+    ? '教師可於 Render 環境變數自訂 <code>TEACHER_USERNAME</code> 及 <code>TEACHER_PASSWORD</code>（初次預設密碼為 <code>math2026</code>，登入後可於右上角更改）。'
+    : '如忘記密碼或未有學生帳號，請聯絡數學科老師重設或開立帳戶。';
+  els.loginError.hidden = true;
+}
+
+function applyAuthenticatedUI() {
+  const u = state.user;
+  if (!u) {
+    els.loginScreen.hidden = false;
+    els.appMain.hidden = true;
+    return;
+  }
+
+  const isTeacher = u.role === 'teacher';
+  els.loginScreen.hidden = true;
+  els.appMain.hidden = false;
+
+  document.querySelectorAll('[data-teacher-only]').forEach(el => {
+    el.hidden = !isTeacher;
+  });
+
+  els.userRoleChip.textContent = isTeacher ? '教師帳戶' : '學生帳戶';
+  els.userRoleChip.classList.toggle('is-teacher', isTeacher);
+  els.userIdentityText.textContent = isTeacher
+    ? `${u.studentName || '數學科老師'}`
+    : `${u.className || ''}${u.studentNo ? ` (${u.studentNo})` : ''} ${u.studentName || u.username}`;
+  els.userUsernameTag.textContent = `@${u.username}`;
+
+  els.studentAiStatus.hidden = isTeacher;
+  if (!isTeacher) {
+    els.studentAiStatus.className = `drive-sync-pill ${state.aiReady ? 'is-synced' : ''}`;
+    els.studentAiStatus.textContent = state.aiReady
+      ? '✓ AI 改卷服務已就緒'
+      : '示範模式（可使用「自對 Marking Scheme 計分」）';
+  }
+
+  updateTeacherStatusBadges();
+  loadUserHistory();
+  renderHistoryDrawer();
+
+  if (isTeacher) {
+    fetchTeacherServerStatus();
+  }
+}
+
+function updateTeacherStatusBadges() {
+  if (!state.user || state.user.role !== 'teacher') return;
+  const live = state.serverStatus
+    ? (state.serverStatus.provider === 'openai' ? state.serverStatus.hasServerOpenaiKey : state.serverStatus.hasServerGeminiKey)
+    : state.aiReady;
+  const model = state.serverStatus
+    ? (state.serverStatus.provider === 'openai' ? state.serverStatus.openaiModel : state.serverStatus.geminiModel)
+    : (state.aiModel || 'gemini-2.5-flash');
+
+  els.btnOpenSettings.classList.toggle('is-live', Boolean(live));
+  els.aiStatusText.textContent = live ? `⚙ 系統設定（${model}）` : '⚙ 系統設定（AI / Drive）';
+
+  const hasDrive = state.serverStatus ? state.serverStatus.hasGdriveWebhook : state.hasGdriveWebhook;
+  els.driveBarStatus.classList.toggle('is-synced', Boolean(hasDrive));
+  els.driveBarStatus.innerHTML = hasDrive
+    ? '<span>✓ 學校 Google Drive 已連結 · 管理設定</span>'
+    : '<span>學校 Google Drive：未連結 · 點此設定</span>';
+}
+
+async function fetchTeacherServerStatus() {
   try {
-    return text ? JSON.parse(text) : {};
+    const resp = await apiFetch('/api/status');
+    if (resp.ok) {
+      state.serverStatus = await parseJsonSafe(resp);
+      if (state.serverStatus.schoolName !== undefined) {
+        applyBrandName(state.serverStatus.schoolName);
+      }
+      updateTeacherStatusBadges();
+    }
   } catch {
-    throw new Error(`伺服器回應格式異常（HTTP ${resp.status}），請稍後再試。`);
+    // ignore
+  }
+}
+
+async function handleLoginSubmit(e) {
+  e.preventDefault();
+  els.loginError.hidden = true;
+  els.btnLoginSubmit.disabled = true;
+
+  try {
+    const resp = await fetch('/api/auth/login', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        username: els.loginUsername.value.trim(),
+        password: els.loginPassword.value,
+        role: state.loginRole
+      })
+    });
+    const data = await parseJsonSafe(resp);
+    if (!resp.ok || !data.ok) {
+      throw new Error(data.error || '登入失敗，請檢查帳號與密碼。');
+    }
+
+    state.token = data.token;
+    state.user = data.user;
+    state.aiReady = Boolean(data.aiReady);
+    state.aiModel = data.aiModel || '';
+    state.hasGdriveWebhook = Boolean(data.hasGdriveWebhook);
+    localStorage.setItem(STORAGE_TOKEN_KEY, state.token);
+    applyBrandName(data.schoolName || '');
+    els.loginPassword.value = '';
+    applyAuthenticatedUI();
+  } catch (err) {
+    els.loginError.hidden = false;
+    els.loginError.textContent = err.message;
+  } finally {
+    els.btnLoginSubmit.disabled = false;
+  }
+}
+
+function handleLogout(optionalMessage = '') {
+  state.token = '';
+  state.user = null;
+  state.serverStatus = null;
+  state.chain = [];
+  state.activeChainIndex = -1;
+  localStorage.removeItem(STORAGE_TOKEN_KEY);
+
+  // Close any open modals
+  [els.studentsModal, els.settingsModal, els.analyticsModal, els.passwordModal, els.historyDrawer].forEach(m => {
+    if (m) m.hidden = true;
+  });
+
+  clearStudentInputs();
+  els.loginUsername.value = '';
+  els.loginPassword.value = '';
+  renderChainBar();
+  showEmptyReport();
+  applyAuthenticatedUI();
+
+  if (optionalMessage) {
+    els.loginError.hidden = false;
+    els.loginError.textContent = optionalMessage;
   }
 }
 
@@ -334,7 +549,7 @@ async function handleImageFiles(fileList, targetKey) {
       const dataUrl = await compressImageFile(file);
       arr.push(dataUrl);
     } catch {
-      // skip invalid file
+      // skip
     }
   }
   renderThumbnails(targetKey);
@@ -418,17 +633,12 @@ function renderSampleQuestionList() {
 }
 
 function renderActiveQuestionCard() {
-  if (state.mode === 'custom') {
+  if (state.mode === 'custom' || !state.activeQuestion) {
     els.activeQuestionBox.hidden = true;
     return;
   }
 
   const q = state.activeQuestion;
-  if (!q) {
-    els.activeQuestionBox.hidden = true;
-    return;
-  }
-
   els.activeQuestionBox.hidden = false;
 
   const tags = [];
@@ -438,8 +648,7 @@ function renderActiveQuestionCard() {
   if (q.verified) {
     tags.push(`<span class="meta-tag is-verified">已雙重驗算 ✓</span>`);
   }
-  const topicText = q.topicName || getTopicLabel(q.topicId);
-  tags.push(`<span class="meta-tag">${escapeHtml(topicText)}</span>`);
+  tags.push(`<span class="meta-tag">${escapeHtml(q.topicName || getTopicLabel(q.topicId))}</span>`);
   tags.push(`<span class="meta-tag">滿分 ${q.marks || 5} 分</span>`);
   els.activeQMeta.innerHTML = tags.join('');
 
@@ -500,7 +709,7 @@ function clearStudentInputs() {
   els.submitError.hidden = true;
 }
 
-// ================= STUDENT SELF-CHECK MARKING SCHEME =================
+// ================= SELF-CHECK MARKING SCHEME =================
 function getEffectiveQuestionForSelfCheck() {
   if (state.mode === 'custom') {
     const topicId = els.customTopic.value;
@@ -528,15 +737,7 @@ function rebuildSelfCheckPanel() {
   els.selfRefAnswer.textContent = q.finalAnswer ? `標準答案：${q.finalAnswer}` : '請核對每一步 M 分（方法分）與 A 分（答案分）';
 
   els.selfRubricList.innerHTML = state.selfRubricItems
-    .map((item, idx) => `
-      <label class="rubric-check-item" data-ridx="${idx}">
-        <input type="checkbox" data-ridx="${idx}" />
-        <div class="rubric-crit-text math-body">
-          <span class="rubric-part-tag">${escapeHtml(item.part)}</span>${escapeHtml(item.criterion)}
-        </div>
-        <span class="step-mark-badge">${escapeHtml(item.markType)}</span>
-      </label>
-    `)
+    .map((item, idx) => `<label class="rubric-check-item" data-ridx="${idx}"><input type="checkbox" data-ridx="${idx}" /><div class="rubric-crit-text"><span class="rubric-part-tag">${escapeHtml(item.part)}</span>${escapeHtml(item.criterion)}</div><span class="step-mark-badge">${escapeHtml(item.markType)}</span></label>`)
     .join('');
 
   els.selfRubricList.querySelectorAll('input[type="checkbox"]').forEach(cb => {
@@ -554,7 +755,6 @@ function rebuildSelfCheckPanel() {
     });
   });
 
-  // Error tag picker
   els.selfErrorTags.innerHTML = ERROR_TAG_OPTIONS.map(
     tag => `<button type="button" class="tag-toggle-btn" data-etag="${escapeHtml(tag)}">${escapeHtml(tag)}</button>`
   ).join('');
@@ -614,7 +814,7 @@ async function handleSelfCheckSubmit() {
 
   const result = {
     mode: 'self-check',
-    gradingMethod: '學生自對 Marking Scheme',
+    gradingMethod: '學生自對計分',
     gradedBy: '學生自對 Marking Scheme 勾選計分',
     detectedQuestion: q.prompt,
     detectedTopic: q.topicName || getTopicLabel(q.topicId),
@@ -644,7 +844,7 @@ async function handleSelfCheckSubmit() {
   });
 }
 
-// ================= UNIFIED RECORD SAVING & GOOGLE DRIVE SYNC =================
+// ================= RECORD SAVING & GOOGLE DRIVE SYNC =================
 async function finalizeGradedAttempt({ resolvedQuestion, result, gradingMethod, images = [] }) {
   if (state.chain.length === 0) {
     state.chain = [{ label: '原題', question: resolvedQuestion, result, driveSynced: false }];
@@ -656,11 +856,9 @@ async function finalizeGradedAttempt({ resolvedQuestion, result, gradingMethod, 
 
   const currentRoundLabel = state.chain[state.activeChainIndex]?.label || '原題';
 
-  // Render report immediately
   renderChainBar();
   renderGradingReport(result, null);
 
-  // Save to local history drawer
   const histEntry = {
     id: `rec-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
     createdAt: new Date().toISOString(),
@@ -670,20 +868,16 @@ async function finalizeGradedAttempt({ resolvedQuestion, result, gradingMethod, 
     result
   };
   state.history.unshift(histEntry);
-  persistHistory();
+  persistUserHistory();
   renderHistoryDrawer();
 
-  // Save to server class analytics + auto-sync to School Google Drive
   try {
-    const resp = await fetch('/api/records', {
+    const resp = await apiFetch('/api/records', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         id: histEntry.id,
         createdAt: histEntry.createdAt,
-        className: state.studentProfile.className || '未填班別',
-        studentNo: state.studentProfile.studentNo || '',
-        studentName: state.studentProfile.studentName || '匿名學生',
         topicName: result.detectedTopic || resolvedQuestion.topicName || getTopicLabel(resolvedQuestion.topicId),
         questionTitle: resolvedQuestion.title || result.detectedTopic || '數學練習',
         roundLabel: currentRoundLabel,
@@ -695,8 +889,7 @@ async function finalizeGradedAttempt({ resolvedQuestion, result, gradingMethod, 
         errorDiagnosis: result.errorDiagnosis || '',
         nextPracticeFocus: result.nextPracticeFocus || '',
         questionSnippet: String(resolvedQuestion.prompt || '').replace(/\$/g, '').slice(0, 180),
-        images,
-        clientConfig: state.clientConfig
+        images
       })
     });
     const saved = await parseJsonSafe(resp);
@@ -705,25 +898,32 @@ async function finalizeGradedAttempt({ resolvedQuestion, result, gradingMethod, 
       updateReportDriveBadge(saved.driveSync);
     }
   } catch {
-    updateReportDriveBadge({ ok: false, error: '暫存於本機紀錄' });
+    updateReportDriveBadge({ ok: false, error: '已保存於個人錯題本' });
   }
 }
 
 function updateReportDriveBadge(driveSync) {
+  const isTeacher = state.user?.role === 'teacher';
   if (!driveSync) {
     els.reportDriveBadge.className = 'drive-sync-pill';
-    els.reportDriveBadge.textContent = '正在寫入統計紀錄...';
+    els.reportDriveBadge.textContent = '正在儲存練習紀錄...';
     return;
   }
   if (driveSync.ok) {
     els.reportDriveBadge.className = 'drive-sync-pill is-synced';
-    els.reportDriveBadge.textContent = `✓ 已自動同步至學校 Google Drive${driveSync.spreadsheetName ? `（${driveSync.spreadsheetName}）` : ''}`;
+    els.reportDriveBadge.textContent = isTeacher
+      ? `✓ 已自動同步至學校 Google Drive${driveSync.spreadsheetName ? `（${driveSync.spreadsheetName}）` : ''}`
+      : '✓ 成績已自動上傳至老師紀錄';
   } else if (driveSync.skipped) {
     els.reportDriveBadge.className = 'drive-sync-pill';
-    els.reportDriveBadge.textContent = '✓ 已記入本機全班統計（可於設定連結學校 Google Drive）';
+    els.reportDriveBadge.textContent = isTeacher
+      ? '✓ 已記入伺服器統計（可於設定連結學校 Google Drive）'
+      : '✓ 成績已記錄至個人練習檔案';
   } else {
     els.reportDriveBadge.className = 'drive-sync-pill';
-    els.reportDriveBadge.textContent = `✓ 已記入本機統計（Drive 暫未同步：${String(driveSync.error || '').slice(0, 40)}）`;
+    els.reportDriveBadge.textContent = isTeacher
+      ? `✓ 已記入伺服器統計（Drive 暫未同步：${String(driveSync.error || '').slice(0, 40)}）`
+      : '✓ 成績已記錄至個人練習檔案';
   }
 }
 
@@ -764,17 +964,14 @@ function renderChainBar() {
       renderActiveQuestionCard();
       rebuildSelfCheckPanel();
       renderChainBar();
-      if (node.result) {
-        renderGradingReport(node.result, { ok: node.driveSynced, skipped: !node.driveSynced });
-      } else {
-        showEmptyReport();
-      }
+      if (node.result) renderGradingReport(node.result, { ok: node.driveSynced, skipped: !node.driveSynced });
+      else showEmptyReport();
     });
     els.chainNodes.appendChild(btn);
   });
 }
 
-// ================= GRADING REPORT RENDERING =================
+// ================= GRADING REPORT =================
 function showEmptyReport() {
   els.reportEmpty.hidden = false;
   els.reportLoading.hidden = true;
@@ -794,24 +991,24 @@ function renderGradingReport(result, driveSync = null) {
   els.reportResult.hidden = false;
   if (driveSync !== undefined) updateReportDriveBadge(driveSync);
 
+  const isTeacher = state.user?.role === 'teacher';
   if (result.aiWarning) {
     els.reportNotice.hidden = false;
-    els.reportNotice.innerHTML = `<span>${escapeHtml(result.aiWarning)}</span><button type="button" class="notice-link" id="inline-open-settings">檢查 AI 設定</button>`;
+    els.reportNotice.innerHTML = `<span>${escapeHtml(result.aiWarning)}</span>${isTeacher ? '<button type="button" class="notice-link" id="inline-open-settings">檢查 AI 設定</button>' : ''}`;
   } else if (result.mode === 'demo-fallback') {
     els.reportNotice.hidden = false;
-    els.reportNotice.innerHTML = `<span>目前為<strong>示範評分模式</strong>（僅作關鍵數值比對）。填入 Gemini API Key 即可啟用手寫圖片視覺批改，或使用左側「學生自對 Marking Scheme 計分」。</span><button type="button" class="notice-link" id="inline-open-settings">立即設定</button>`;
+    els.reportNotice.innerHTML = isTeacher
+      ? '<span>目前為<strong>示範評分模式</strong>。請於教師系統設定填入 Gemini API Key 啟用手寫視覺逐行改卷。</span><button type="button" class="notice-link" id="inline-open-settings">立即設定</button>'
+      : '<span>目前老師尚未啟用 AI 讀圖模式，系統以示範核對模式計分；你亦可使用左側「學生自對 Marking Scheme 計分」逐項核對！</span>';
   } else {
     els.reportNotice.hidden = true;
   }
 
   const inlineSettingsBtn = $('inline-open-settings');
-  if (inlineSettingsBtn) {
-    inlineSettingsBtn.addEventListener('click', () => openSettingsModal('ai'));
-  }
+  if (inlineSettingsBtn) inlineSettingsBtn.addEventListener('click', () => openSettingsModal('ai'));
 
   const pct = Math.max(0, Math.min(100, Number(result.percentage || 0)));
-  const circumference = 2 * Math.PI * 35;
-  const offset = circumference * (1 - pct / 100);
+  const offset = (2 * Math.PI * 35) * (1 - pct / 100);
   els.scoreRingFg.style.strokeDashoffset = String(offset);
   els.scoreRingFg.classList.remove('is-high', 'is-mid', 'is-low');
   els.scoreRingFg.classList.add(pct >= 80 ? 'is-high' : pct >= 50 ? 'is-mid' : 'is-low');
@@ -821,11 +1018,9 @@ function renderGradingReport(result, driveSync = null) {
   els.scoreCaption.textContent = `${result.detectedTopic || '中學數學（必修部分）'} · ${result.gradedBy || 'AI 閱卷引擎'}`;
 
   const tags = Array.isArray(result.errorTags) ? result.errorTags : [];
-  if (tags.length === 0 && pct >= 80) {
-    els.scoreTags.innerHTML = '<span class="ok-chip">步驟完整準確 · 過關！</span>';
-  } else {
-    els.scoreTags.innerHTML = tags.map(t => `<span class="err-chip">${escapeHtml(t)}</span>`).join('');
-  }
+  els.scoreTags.innerHTML = (tags.length === 0 && pct >= 80)
+    ? '<span class="ok-chip">步驟完整準確 · 過關！</span>'
+    : tags.map(t => `<span class="err-chip">${escapeHtml(t)}</span>`).join('');
 
   const steps = Array.isArray(result.stepMarks) ? result.stepMarks : [];
   els.stepMarksList.innerHTML = steps
@@ -867,11 +1062,12 @@ function exportPdfMistakeNotebook(entries, subtitle = '個人數學錯題訂正�
     alert('目前沒有可匯出的紀錄。');
     return;
   }
-  const stu = state.studentProfile;
-  const studentLabel = [stu.className, stu.studentNo ? `(${stu.studentNo})` : '', stu.studentName]
-    .filter(Boolean)
-    .join(' ') || '未填寫姓名';
+  const u = state.user || {};
+  const studentLabel = u.role === 'teacher'
+    ? (u.studentName || '教師')
+    : [u.className, u.studentNo ? `(${u.studentNo})` : '', u.studentName || u.username].filter(Boolean).join(' ');
   const dateStr = new Date().toLocaleDateString('zh-HK', { year: 'numeric', month: 'long', day: 'numeric' });
+  const brand = state.schoolName ? `${state.schoolName} · 數理閱卷室` : '數理閱卷室';
 
   const cardsHtml = entries
     .map((entry, idx) => {
@@ -904,7 +1100,7 @@ function exportPdfMistakeNotebook(entries, subtitle = '個人數學錯題訂正�
   els.printNotebook.innerHTML = `
     <div class="pn-header">
       <div>
-        <h1 class="pn-title">數理閱卷室 · ${escapeHtml(subtitle)}</h1>
+        <h1 class="pn-title">${escapeHtml(brand)} · ${escapeHtml(subtitle)}</h1>
         <div class="pn-meta">學生：${escapeHtml(studentLabel)} ｜ 共 ${entries.length} 題 ｜ 列印日期：${escapeHtml(dateStr)}</div>
       </div>
       <div class="pn-meta">香港中學數學（必修部分）</div>
@@ -913,55 +1109,10 @@ function exportPdfMistakeNotebook(entries, subtitle = '個人數學錯題訂正�
   `;
 
   renderMath(els.printNotebook);
-  setTimeout(() => {
-    window.print();
-  }, 180);
+  setTimeout(() => window.print(), 180);
 }
 
-// ================= API ACTIONS =================
-async function fetchServerStatus() {
-  try {
-    const resp = await fetch('/api/status');
-    if (resp.ok) {
-      state.serverStatus = await resp.json();
-    }
-  } catch {
-    state.serverStatus = null;
-  }
-  updateStatusBadges();
-}
-
-function hasEffectiveApiKey() {
-  const provider = state.clientConfig.provider || state.serverStatus?.provider || 'gemini';
-  if (provider === 'openai') {
-    return Boolean(state.clientConfig.openaiApiKey || state.serverStatus?.hasServerOpenaiKey);
-  }
-  return Boolean(state.clientConfig.geminiApiKey || state.serverStatus?.hasServerGeminiKey);
-}
-
-function hasEffectiveGdrive() {
-  return Boolean(state.clientConfig.gdriveWebhookUrl || state.serverStatus?.hasGdriveWebhook);
-}
-
-function updateStatusBadges() {
-  const live = hasEffectiveApiKey();
-  const provider = state.clientConfig.provider || state.serverStatus?.provider || 'gemini';
-  const model = provider === 'openai'
-    ? (state.clientConfig.openaiModel || state.serverStatus?.openaiModel || 'gpt-4o-mini')
-    : (state.clientConfig.geminiModel || state.serverStatus?.geminiModel || 'gemini-2.5-flash');
-
-  els.btnOpenSettings.classList.toggle('is-live', live);
-  els.aiStatusText.textContent = live
-    ? `⚙ AI 已連線（${model}）`
-    : '⚙ 系統設定（AI / Drive）';
-
-  const driveConnected = hasEffectiveGdrive();
-  els.driveBarStatus.classList.toggle('is-synced', driveConnected);
-  els.driveBarStatus.innerHTML = driveConnected
-    ? '<span>✓ 學校 Google Drive 已連結 · 管理設定</span>'
-    : '<span>學校 Google Drive：未連結 · 點此設定</span>';
-}
-
+// ================= GRADING & SIMILAR QUESTION API =================
 function buildCurrentQuestionPayload() {
   if (state.mode === 'custom') {
     const topicId = els.customTopic.value;
@@ -1018,15 +1169,14 @@ async function handleGradeSubmit() {
   showLoadingReport('AI 正在逐行批改你的步驟與算式...');
 
   try {
-    const resp = await fetch('/api/grade', {
+    const resp = await apiFetch('/api/grade', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         ...qPayload,
         studentSteps,
         studentAnswerText,
-        studentImages: state.answerImages,
-        clientConfig: state.clientConfig
+        studentImages: state.answerImages
       })
     });
     const data = await parseJsonSafe(resp);
@@ -1072,7 +1222,6 @@ async function handleGenerateSimilar(difficultyMode) {
   const currentNode = state.chain[state.activeChainIndex];
   const baseQuestion = currentNode?.question || state.activeQuestion;
   const lastResult = currentNode?.result || null;
-
   if (!baseQuestion || !baseQuestion.prompt) return;
 
   state.isGenerating = true;
@@ -1081,7 +1230,7 @@ async function handleGenerateSimilar(difficultyMode) {
 
   try {
     const previousGeneratedPrompts = state.chain.map(n => n.question?.prompt).filter(Boolean);
-    const resp = await fetch('/api/generate-similar', {
+    const resp = await apiFetch('/api/generate-similar', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
@@ -1093,8 +1242,7 @@ async function handleGenerateSimilar(difficultyMode) {
         difficultyMode,
         errorDiagnosis: lastResult?.errorDiagnosis || '',
         nextPracticeFocus: lastResult?.nextPracticeFocus || '',
-        previousGeneratedPrompts,
-        clientConfig: state.clientConfig
+        previousGeneratedPrompts
       })
     });
     const data = await parseJsonSafe(resp);
@@ -1110,13 +1258,7 @@ async function handleGenerateSimilar(difficultyMode) {
       verificationNote: data.verificationNote || ''
     };
 
-    const nextNum = state.chain.length;
-    state.chain.push({
-      label: `類題 #${nextNum}`,
-      question: newQ,
-      result: null,
-      driveSynced: false
-    });
+    state.chain.push({ label: `類題 #${state.chain.length}`, question: newQ, result: null, driveSynced: false });
     state.activeChainIndex = state.chain.length - 1;
     state.mode = 'generated';
     state.activeQuestion = newQ;
@@ -1142,19 +1284,210 @@ async function handleGenerateSimilar(difficultyMode) {
   }
 }
 
-// ================= TEACHER CLASS ANALYTICS MODAL =================
+// ================= TEACHER: STUDENT ACCOUNT MANAGER =================
+function setStudentsTab(tab) {
+  const isBulk = tab === 'bulk';
+  els.tabStuSingle.classList.toggle('is-active', !isBulk);
+  els.tabStuBulk.classList.toggle('is-active', isBulk);
+  els.panelStuSingle.hidden = isBulk;
+  els.panelStuBulk.hidden = !isBulk;
+}
+
+async function loadStudentsRoster() {
+  try {
+    const resp = await apiFetch('/api/teacher/students');
+    const data = await parseJsonSafe(resp);
+    if (!resp.ok || !data.ok) throw new Error(data.error || '載入學生名單失敗');
+    state.studentsRoster = data.students || [];
+
+    const classes = Array.from(new Set(state.studentsRoster.map(s => s.className || '未填班別'))).sort();
+    const prev = els.stuFilterClass.value || 'all';
+    els.stuFilterClass.innerHTML = '<option value="all">全部班別</option>' + classes.map(c => `<option value="${escapeHtml(c)}">${escapeHtml(c)}</option>`).join('');
+    if ([...els.stuFilterClass.options].some(o => o.value === prev)) els.stuFilterClass.value = prev;
+
+    renderStudentsTable();
+  } catch (err) {
+    els.stuNotice.hidden = false;
+    els.stuNotice.textContent = err.message;
+  }
+}
+
+function renderStudentsTable() {
+  const cls = els.stuFilterClass.value || 'all';
+  const q = els.stuSearchInput.value.trim().toLowerCase();
+  const rows = state.studentsRoster.filter(s => {
+    const okCls = cls === 'all' || (s.className || '未填班別') === cls;
+    const okQ = !q || s.studentName.toLowerCase().includes(q) || s.username.toLowerCase().includes(q) || String(s.studentNo || '').includes(q);
+    return okCls && okQ;
+  });
+
+  if (!rows.length) {
+    els.studentsTbody.innerHTML = '<tr><td colspan="7" style="text-align:center; color:var(--ink-muted);">暫無符合條件的學生帳戶，可於上方新增或批量匯入。</td></tr>';
+    return;
+  }
+
+  els.studentsTbody.innerHTML = rows
+    .map(s => `
+      <tr>
+        <td style="font-weight:700;">${escapeHtml(s.className)}</td>
+        <td style="font-family:var(--font-mono);">${escapeHtml(s.studentNo || '—')}</td>
+        <td style="font-weight:600;">${escapeHtml(s.studentName)}</td>
+        <td style="font-family:var(--font-mono);">${escapeHtml(s.username)}</td>
+        <td style="font-family:var(--font-mono);">${s.attempts} 題 / ${s.avgPct !== null ? `${s.avgPct}%` : '—'}</td>
+        <td><span class="status-badge-sm ${s.active ? 'is-active' : 'is-disabled'}">${s.active ? '正常' : '已停用'}</span></td>
+        <td>
+          <div class="action-cell">
+            <button type="button" class="btn-xs" data-stu-act="reset" data-sid="${escapeHtml(s.id)}" data-sname="${escapeHtml(s.studentName)}">重設密碼</button>
+            <button type="button" class="btn-xs" data-stu-act="toggle" data-sid="${escapeHtml(s.id)}">${s.active ? '停用' : '啟用'}</button>
+            <button type="button" class="btn-xs is-danger" data-stu-act="delete" data-sid="${escapeHtml(s.id)}" data-sname="${escapeHtml(s.studentName)}">刪除</button>
+          </div>
+        </td>
+      </tr>
+    `)
+    .join('');
+
+  els.studentsTbody.querySelectorAll('[data-stu-act]').forEach(btn => {
+    btn.addEventListener('click', () => handleStudentRowAction(btn.dataset.stuAct, btn.dataset.sid, btn.dataset.sname));
+  });
+}
+
+async function handleAddSingleStudent(e) {
+  e.preventDefault();
+  els.stuNotice.hidden = true;
+  try {
+    const resp = await apiFetch('/api/teacher/students', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        className: els.newStuClass.value.trim(),
+        studentNo: els.newStuNo.value.trim(),
+        studentName: els.newStuName.value.trim(),
+        username: els.newStuUser.value.trim(),
+        password: els.newStuPass.value.trim() || '123456'
+      })
+    });
+    const data = await parseJsonSafe(resp);
+    if (!resp.ok || !data.ok) throw new Error(data.error || '新增學生失敗');
+
+    els.stuNotice.hidden = false;
+    els.stuNotice.textContent = `✓ 已建立學生「${data.student.className} ${data.student.studentName}」（帳號：${data.student.username}，初始密碼：${data.initialPassword}）。`;
+    els.newStuNo.value = '';
+    els.newStuName.value = '';
+    els.newStuUser.value = '';
+    await loadStudentsRoster();
+  } catch (err) {
+    els.stuNotice.hidden = false;
+    els.stuNotice.textContent = `✕ ${err.message}`;
+  }
+}
+
+async function handleBulkImportStudents() {
+  els.stuNotice.hidden = true;
+  els.btnRunBulkImport.disabled = true;
+  try {
+    const resp = await apiFetch('/api/teacher/students/bulk', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        linesText: els.bulkStuText.value,
+        defaultPassword: els.bulkDefaultPass.value.trim() || '123456'
+      })
+    });
+    const data = await parseJsonSafe(resp);
+    if (!resp.ok || !data.ok) throw new Error(data.error || '批量匯入失敗');
+
+    state.lastBulkCreated = data.created || [];
+    els.btnDownloadBulkCsv.hidden = state.lastBulkCreated.length === 0;
+    els.stuNotice.hidden = false;
+    els.stuNotice.textContent = `✓ 成功建立 ${state.lastBulkCreated.length} 個學生帳戶${data.skipped?.length ? `（略過 ${data.skipped.length} 筆重複或格式異常）` : ''}！可點擊「下載剛建立帳號密碼表」派發給學生。`;
+    els.bulkStuText.value = '';
+    await loadStudentsRoster();
+  } catch (err) {
+    els.stuNotice.hidden = false;
+    els.stuNotice.textContent = `✕ ${err.message}`;
+  } finally {
+    els.btnRunBulkImport.disabled = false;
+  }
+}
+
+function downloadBulkCredentialsCsv() {
+  if (!state.lastBulkCreated.length) return;
+  const headers = ['班別', '學號', '姓名', '登入帳號', '初始密碼'];
+  const rows = state.lastBulkCreated.map(s => [s.className, s.studentNo, s.studentName, s.username, s.initialPassword]);
+  const csv = '\uFEFF' + [headers, ...rows].map(r => r.map(escapeCsvCell).join(',')).join('\r\n');
+  downloadBlob(new Blob([csv], { type: 'text/csv;charset=utf-8' }), `student-accounts-${new Date().toISOString().slice(0, 10)}.csv`);
+}
+
+async function handleStudentRowAction(act, id, name) {
+  els.stuNotice.hidden = true;
+  try {
+    let payload = { id };
+    if (act === 'delete') {
+      if (!confirm(`確定要刪除學生「${name}」的帳戶嗎？（過往作答統計紀錄會保留）`)) return;
+      payload.action = 'delete';
+    } else if (act === 'reset') {
+      const newPass = prompt(`請輸入學生「${name}」的新密碼（至少 4 位字元）：`, '123456');
+      if (!newPass) return;
+      payload.action = 'reset-password';
+      payload.newPassword = newPass.trim();
+    } else if (act === 'toggle') {
+      payload.action = 'toggle-active';
+    }
+
+    const resp = await apiFetch('/api/teacher/students/update', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload)
+    });
+    const data = await parseJsonSafe(resp);
+    if (!resp.ok || !data.ok) throw new Error(data.error || '操作失敗');
+
+    els.stuNotice.hidden = false;
+    els.stuNotice.textContent = act === 'delete'
+      ? `✓ 已刪除學生「${name}」帳戶。`
+      : act === 'reset'
+      ? `✓ 已重設學生「${name}」的登入密碼。`
+      : `✓ 已更新學生帳戶狀態。`;
+    await loadStudentsRoster();
+  } catch (err) {
+    els.stuNotice.hidden = false;
+    els.stuNotice.textContent = `✕ ${err.message}`;
+  }
+}
+
+async function handleDriveRosterSync(direction) {
+  els.stuNotice.hidden = false;
+  els.stuNotice.textContent = direction === 'restore' ? '正在從學校 Google Drive 還原學生帳戶與紀錄...' : '正在將全部學生帳戶備份至學校 Google Drive...';
+  try {
+    const resp = await apiFetch('/api/teacher/students/sync-drive', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ direction })
+    });
+    const data = await parseJsonSafe(resp);
+    if (!resp.ok || !data.ok) throw new Error(data.error || 'Google Drive 同步失敗');
+    els.stuNotice.textContent = direction === 'restore'
+      ? `✓ 已從學校 Google Drive 還原 ${data.restoredUsers} 個帳戶及 ${data.restoredRecords} 筆作答紀錄！`
+      : `✓ 已成功備份 ${data.savedUsers} 個帳戶至學校 Google Drive「學生帳戶備份」工作表！`;
+    await loadStudentsRoster();
+  } catch (err) {
+    els.stuNotice.textContent = `✕ ${err.message}`;
+  }
+}
+
+// ================= TEACHER: CLASS & STUDENT ANALYTICS =================
 async function loadAndRenderAnalytics() {
   const cls = els.analyticsClassFilter.value || 'all';
+  const stuQ = els.analyticsStudentSearch.value.trim();
   els.analyticsSyncBanner.hidden = true;
 
   try {
-    const resp = await fetch(`/api/analytics?className=${encodeURIComponent(cls)}`);
+    const resp = await apiFetch(`/api/analytics?className=${encodeURIComponent(cls)}&student=${encodeURIComponent(stuQ)}`);
     const data = await parseJsonSafe(resp);
     if (!resp.ok || !data.ok) throw new Error(data.error || '載入統計失敗');
 
     const a = data.analytics;
 
-    // Populate class dropdown cleanly while keeping selected value
     const prevVal = cls;
     els.analyticsClassFilter.innerHTML =
       '<option value="all">全部班別</option>' +
@@ -1168,7 +1501,6 @@ async function loadAndRenderAnalytics() {
     els.kpiAvg.textContent = `${a.avgPct}%`;
     els.kpiPass.textContent = `${a.passRate}%`;
 
-    // Error bars
     if (!a.errorStats.length) {
       els.analyticsErrorBars.innerHTML = '<div style="font-size:13px; color:var(--ink-muted); padding:10px 0;">暫無錯因紀錄。</div>';
     } else {
@@ -1186,7 +1518,6 @@ async function loadAndRenderAnalytics() {
         .join('');
     }
 
-    // Topic table
     if (!a.topicStats.length) {
       els.analyticsTopicTbody.innerHTML = '<tr><td colspan="4" style="text-align:center; color:var(--ink-muted);">暫無作答資料</td></tr>';
     } else {
@@ -1202,9 +1533,26 @@ async function loadAndRenderAnalytics() {
         .join('');
     }
 
-    // Recent records table
+    // Per-student summary table
+    if (!a.studentStats || !a.studentStats.length) {
+      els.analyticsStudentTbody.innerHTML = '<tr><td colspan="6" style="text-align:center; color:var(--ink-muted);">尚未有學生練習紀錄。</td></tr>';
+    } else {
+      els.analyticsStudentTbody.innerHTML = a.studentStats
+        .map(s => `
+          <tr>
+            <td style="font-weight:700;">${escapeHtml(s.className)} ${escapeHtml(s.studentNo ? `(${s.studentNo})` : '')}</td>
+            <td><strong>${escapeHtml(s.studentName)}</strong> <span style="font-family:var(--font-mono); color:var(--ink-muted); font-size:11.5px;">${escapeHtml(s.username ? `@${s.username}` : '')}</span></td>
+            <td style="font-family:var(--font-mono);">${s.attempts}</td>
+            <td style="font-family:var(--font-mono); font-weight:700; color:${s.avgPct >= 80 ? 'var(--success-ink)' : s.avgPct < 55 ? 'var(--danger-ink)' : 'var(--warn-ink)'};">${s.avgPct}%</td>
+            <td style="font-family:var(--font-mono);">${s.passRate}%</td>
+            <td>${escapeHtml(s.weakestTopic)}</td>
+          </tr>
+        `)
+        .join('');
+    }
+
     if (!a.recentRecords.length) {
-      els.analyticsRecordsTbody.innerHTML = '<tr><td colspan="7" style="text-align:center; color:var(--ink-muted);">尚未有學生提交紀錄。完成任何一次改卷或自對計分即會顯示於此。</td></tr>';
+      els.analyticsRecordsTbody.innerHTML = '<tr><td colspan="7" style="text-align:center; color:var(--ink-muted);">尚未有學生提交紀錄。</td></tr>';
     } else {
       els.analyticsRecordsTbody.innerHTML = a.recentRecords
         .map(r => {
@@ -1230,20 +1578,32 @@ async function loadAndRenderAnalytics() {
   }
 }
 
+async function handleExportCsvAuthenticated() {
+  try {
+    const cls = els.analyticsClassFilter.value || 'all';
+    const stuQ = els.analyticsStudentSearch.value.trim();
+    const resp = await apiFetch(`/api/analytics/export.csv?className=${encodeURIComponent(cls)}&student=${encodeURIComponent(stuQ)}`);
+    if (!resp.ok) throw new Error('匯出 CSV 失敗');
+    const blob = await resp.blob();
+    downloadBlob(blob, `math-class-analytics-${new Date().toISOString().slice(0, 10)}.csv`);
+  } catch (err) {
+    els.analyticsSyncBanner.hidden = false;
+    els.analyticsSyncBanner.textContent = err.message;
+  }
+}
+
 async function handleSyncAllToDrive() {
   els.btnSyncAllDrive.disabled = true;
   els.analyticsSyncBanner.hidden = false;
   els.analyticsSyncBanner.textContent = '正在將本地統計紀錄同步至學校 Google Drive...';
   try {
-    const resp = await fetch('/api/gdrive/sync-all', {
+    const resp = await apiFetch('/api/gdrive/sync-all', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ clientConfig: state.clientConfig })
+      body: JSON.stringify({})
     });
     const data = await parseJsonSafe(resp);
-    if (!resp.ok || !data.ok) {
-      throw new Error(data.error || '同步失敗，請先於設定連結學校 Google Drive');
-    }
+    if (!resp.ok || !data.ok) throw new Error(data.error || '同步失敗，請先於設定連結學校 Google Drive');
     els.analyticsSyncBanner.textContent = `✓ 同步成功！新增寫入 ${data.appended ?? 0} 筆紀錄至學校 Google Drive${data.spreadsheetName ? `「${data.spreadsheetName}」` : ''}。`;
     await loadAndRenderAnalytics();
   } catch (err) {
@@ -1253,30 +1613,26 @@ async function handleSyncAllToDrive() {
   }
 }
 
-// ================= SETTINGS MODAL =================
+// ================= TEACHER: SETTINGS MODAL =================
 function setSettingsTab(tab) {
   const isDrive = tab === 'gdrive';
   els.tabCfgAi.classList.toggle('is-active', !isDrive);
-  els.tabCfgAi.setAttribute('aria-selected', String(!isDrive));
   els.tabCfgGdrive.classList.toggle('is-active', isDrive);
-  els.tabCfgGdrive.setAttribute('aria-selected', String(isDrive));
   els.panelCfgAi.hidden = isDrive;
   els.panelCfgGdrive.hidden = !isDrive;
-  if (isDrive && !state.gasScriptCode) {
-    loadGasScriptPreview();
-  }
+  if (isDrive && !state.gasScriptCode) loadGasScriptPreview();
 }
 
 async function loadGasScriptPreview() {
   try {
-    const resp = await fetch('/api/gdrive/script');
+    const resp = await apiFetch('/api/gdrive/script');
     const data = await parseJsonSafe(resp);
     if (data.ok && data.code) {
       state.gasScriptCode = data.code;
       els.gasCodePreview.textContent = data.code;
     }
   } catch {
-    els.gasCodePreview.textContent = '無法載入 Code.gs，請直接開啟專案資料夾內的 google-apps-script/Code.gs。';
+    els.gasCodePreview.textContent = '無法載入 Code.gs。';
   }
 }
 
@@ -1286,57 +1642,53 @@ function syncProviderFields(provider) {
   els.cfgOpenaiFields.hidden = !isOpenai;
 }
 
-function openSettingsModal(initialTab = 'ai') {
-  const provider = state.clientConfig.provider || state.serverStatus?.provider || 'gemini';
+async function openSettingsModal(initialTab = 'ai') {
+  await fetchTeacherServerStatus();
+  const s = state.serverStatus || {};
+  const provider = s.provider || 'gemini';
   const radio = document.querySelector(`input[name="ai-provider"][value="${provider}"]`);
   if (radio) radio.checked = true;
   syncProviderFields(provider);
 
-  els.cfgGeminiKey.value = state.clientConfig.geminiApiKey || '';
-  els.cfgGeminiModel.value = state.clientConfig.geminiModel || state.serverStatus?.geminiModel || 'gemini-2.5-flash';
-  els.cfgOpenaiBase.value = state.clientConfig.openaiBaseUrl || state.serverStatus?.openaiBaseUrl || 'https://api.openai.com/v1';
-  els.cfgOpenaiKey.value = state.clientConfig.openaiApiKey || '';
-  els.cfgOpenaiModel.value = state.clientConfig.openaiModel || state.serverStatus?.openaiModel || 'gpt-4o-mini';
+  els.cfgSchoolName.value = s.schoolName || state.schoolName || '';
+  els.cfgGeminiKey.value = '';
+  els.cfgGeminiModel.value = s.geminiModel || 'gemini-2.5-flash';
+  els.cfgOpenaiBase.value = s.openaiBaseUrl || 'https://api.openai.com/v1';
+  els.cfgOpenaiKey.value = '';
+  els.cfgOpenaiModel.value = s.openaiModel || 'gpt-4o-mini';
 
-  els.cfgGdriveUrl.value = state.clientConfig.gdriveWebhookUrl || state.serverStatus?.gdriveWebhookUrl || '';
-  els.cfgGdriveSecret.value = state.clientConfig.gdriveSecret || '';
-  els.cfgGdriveAutoSync.checked = state.clientConfig.gdriveAutoSync !== false;
-  els.cfgGdriveImages.checked = Boolean(state.clientConfig.gdriveIncludeImages || state.serverStatus?.gdriveIncludeImages);
+  els.cfgGdriveUrl.value = s.gdriveWebhookUrl || '';
+  els.cfgGdriveSecret.value = '';
+  els.cfgGdriveAutoSync.checked = s.gdriveAutoSync !== false;
+  els.cfgGdriveImages.checked = Boolean(s.gdriveIncludeImages);
   els.gdriveTestResult.hidden = true;
 
-  if (state.serverStatus?.hasServerGeminiKey) {
-    els.serverGeminiHint.textContent = `伺服器已保存 Gemini Key（${state.serverStatus.geminiKeyMasked}）；如無需更改可留空。`;
-  }
-  if (state.serverStatus?.hasServerOpenaiKey) {
-    els.serverOpenaiHint.textContent = `伺服器已保存 API Key（${state.serverStatus.openaiKeyMasked}）；如無需更改可留空。`;
-  }
+  els.serverGeminiHint.textContent = s.hasServerGeminiKey
+    ? `伺服器已保存 Gemini Key（${s.geminiKeyMasked}）；如無需更改可留空。`
+    : '建議同時設於 Render 環境變數 GEMINI_API_KEY，確保免費版重啟後永不遺失。';
+  els.serverOpenaiHint.textContent = s.hasServerOpenaiKey
+    ? `伺服器已保存 OpenAI Key（${s.openaiKeyMasked}）；如無需更改可留空。`
+    : '支援 OpenAI、OpenRouter、DeepSeek 等相容介面。';
 
   setSettingsTab(initialTab);
   els.settingsModal.hidden = false;
-}
-
-function closeSettingsModal() {
-  els.settingsModal.hidden = true;
 }
 
 async function handleTestGdrive() {
   els.gdriveTestResult.hidden = false;
   els.gdriveTestResult.textContent = '正在連線至學校 Google Drive Apps Script 測試...';
   try {
-    const resp = await fetch('/api/gdrive/test', {
+    const resp = await apiFetch('/api/gdrive/test', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         gdriveWebhookUrl: els.cfgGdriveUrl.value.trim(),
-        gdriveSecret: els.cfgGdriveSecret.value.trim(),
-        clientConfig: state.clientConfig
+        gdriveSecret: els.cfgGdriveSecret.value.trim() || undefined
       })
     });
     const data = await parseJsonSafe(resp);
-    if (!resp.ok || !data.ok) {
-      throw new Error(data.error || '測試連線失敗');
-    }
-    els.gdriveTestResult.textContent = `✓ 連線成功！已連接試算表「${data.spreadsheetName}」（現有 ${data.existingRows ?? 0} 筆紀錄）。`;
+    if (!resp.ok || !data.ok) throw new Error(data.error || '測試連線失敗');
+    els.gdriveTestResult.textContent = `✓ 連線成功！試算表：「${data.spreadsheetName}」（現有 ${data.existingRows ?? 0} 筆作答紀錄、${data.existingUsers ?? 0} 筆備份帳戶）。`;
   } catch (err) {
     els.gdriveTestResult.textContent = `✕ ${err.message}`;
   }
@@ -1348,69 +1700,85 @@ async function handleCopyGasScript() {
   try {
     await navigator.clipboard.writeText(state.gasScriptCode);
     els.gdriveTestResult.hidden = false;
-    els.gdriveTestResult.textContent = '✓ 已複製 Code.gs 完整腳本！請貼到學校 Google 試算表的「擴充功能 > Apps Script」。';
+    els.gdriveTestResult.textContent = '✓ 已複製最新 Code.gs 完整腳本！';
   } catch {
     els.gdriveTestResult.hidden = false;
-    els.gdriveTestResult.textContent = '請展開下方「查看 2 分鐘設定教學與 Code.gs 預覽」手動複製程式碼。';
+    els.gdriveTestResult.textContent = '請展開下方預覽手動複製程式碼。';
   }
 }
 
 async function handleSaveSettings() {
   const provider = document.querySelector('input[name="ai-provider"]:checked')?.value || 'gemini';
-  const nextCfg = {
+  const payload = {
+    schoolName: els.cfgSchoolName.value.trim(),
     provider,
-    geminiApiKey: els.cfgGeminiKey.value.trim(),
     geminiModel: els.cfgGeminiModel.value,
     openaiBaseUrl: els.cfgOpenaiBase.value.trim() || 'https://api.openai.com/v1',
-    openaiApiKey: els.cfgOpenaiKey.value.trim(),
     openaiModel: els.cfgOpenaiModel.value.trim() || 'gpt-4o-mini',
     gdriveWebhookUrl: els.cfgGdriveUrl.value.trim(),
-    gdriveSecret: els.cfgGdriveSecret.value.trim(),
     gdriveAutoSync: els.cfgGdriveAutoSync.checked,
     gdriveIncludeImages: els.cfgGdriveImages.checked
   };
+  if (els.cfgGeminiKey.value.trim()) payload.geminiApiKey = els.cfgGeminiKey.value.trim();
+  if (els.cfgOpenaiKey.value.trim()) payload.openaiApiKey = els.cfgOpenaiKey.value.trim();
+  if (els.cfgGdriveSecret.value.trim()) payload.gdriveSecret = els.cfgGdriveSecret.value.trim();
 
-  saveClientConfig(nextCfg);
-
-  if (els.cfgSaveServer.checked) {
-    try {
-      const payload = {
-        provider: nextCfg.provider,
-        geminiModel: nextCfg.geminiModel,
-        openaiBaseUrl: nextCfg.openaiBaseUrl,
-        openaiModel: nextCfg.openaiModel,
-        gdriveWebhookUrl: nextCfg.gdriveWebhookUrl,
-        gdriveAutoSync: nextCfg.gdriveAutoSync,
-        gdriveIncludeImages: nextCfg.gdriveIncludeImages
-      };
-      if (nextCfg.geminiApiKey) payload.geminiApiKey = nextCfg.geminiApiKey;
-      if (nextCfg.openaiApiKey) payload.openaiApiKey = nextCfg.openaiApiKey;
-      if (nextCfg.gdriveSecret) payload.gdriveSecret = nextCfg.gdriveSecret;
-
-      const resp = await fetch('/api/config', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(payload)
-      });
-      if (resp.ok) {
-        state.serverStatus = await resp.json();
-      }
-    } catch {
-      // keep clientConfig saved locally
-    }
+  try {
+    const resp = await apiFetch('/api/config', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload)
+    });
+    const saved = await parseJsonSafe(resp);
+    if (!resp.ok || !saved.ok) throw new Error(saved.error || '儲存設定失敗');
+    state.serverStatus = saved;
+    applyBrandName(saved.schoolName || '');
+    updateTeacherStatusBadges();
+    els.settingsModal.hidden = true;
+  } catch (err) {
+    alert(err.message);
   }
-
-  updateStatusBadges();
-  closeSettingsModal();
 }
 
-// ================= HISTORY / MISTAKE NOTEBOOK DRAWER =================
+// ================= CHANGE PASSWORD =================
+async function handleChangePassword(e) {
+  e.preventDefault();
+  els.pwdMsg.hidden = true;
+  const oldPassword = els.pwdOld.value;
+  const newPassword = els.pwdNew.value.trim();
+  const confirmPwd = els.pwdConfirm.value.trim();
+
+  if (newPassword !== confirmPwd) {
+    els.pwdMsg.hidden = false;
+    els.pwdMsg.textContent = '兩次輸入的新密碼不一致，請重新檢查。';
+    return;
+  }
+
+  try {
+    const resp = await apiFetch('/api/auth/change-password', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ oldPassword, newPassword })
+    });
+    const data = await parseJsonSafe(resp);
+    if (!resp.ok || !data.ok) throw new Error(data.error || '更改密碼失敗');
+    els.pwdMsg.hidden = false;
+    els.pwdMsg.textContent = '✓ 密碼已成功更新！';
+    els.pwdOld.value = '';
+    els.pwdNew.value = '';
+    els.pwdConfirm.value = '';
+  } catch (err) {
+    els.pwdMsg.hidden = false;
+    els.pwdMsg.textContent = `✕ ${err.message}`;
+  }
+}
+
+// ================= PERSONAL MISTAKE NOTEBOOK DRAWER =================
 function getFilteredHistory() {
   const mode = els.historyFilter.value || 'all';
-  if (mode === 'mistakes') {
-    return state.history.filter(item => Number(item.result?.percentage ?? 100) < 100);
-  }
-  return state.history;
+  return mode === 'mistakes'
+    ? state.history.filter(item => Number(item.result?.percentage ?? 100) < 100)
+    : state.history;
 }
 
 function renderHistoryDrawer() {
@@ -1418,7 +1786,7 @@ function renderHistoryDrawer() {
   const items = getFilteredHistory();
 
   if (items.length === 0) {
-    els.historyList.innerHTML = '<div style="padding:36px 12px; text-align:center; color:var(--ink-muted); font-size:13.5px;">此分類下暫無練習紀錄。完成任何一次改卷或自對計分後會自動保存在這裡，並可隨時匯出 PDF 錯題本。</div>';
+    els.historyList.innerHTML = '<div style="padding:36px 12px; text-align:center; color:var(--ink-muted); font-size:13.5px;">暫無練習紀錄。完成任何一次改卷或自對計分後會自動保存在你的個人錯題本。</div>';
     return;
   }
 
@@ -1481,10 +1849,13 @@ function bindDropzone(zoneEl, inputEl, targetKey) {
 }
 
 function bindEvents() {
-  [els.stuClass, els.stuNo, els.stuName].forEach(inp => {
-    inp.addEventListener('input', saveStudentProfile);
-  });
+  // Login
+  els.loginTabStudent.addEventListener('click', () => setLoginRoleTab('student'));
+  els.loginTabTeacher.addEventListener('click', () => setLoginRoleTab('teacher'));
+  els.loginForm.addEventListener('submit', handleLoginSubmit);
+  els.btnLogout.addEventListener('click', () => handleLogout());
 
+  // Main workspace tabs
   els.tabBank.addEventListener('click', () => {
     state.chain = [];
     state.activeChainIndex = -1;
@@ -1493,7 +1864,6 @@ function bindEvents() {
     renderChainBar();
     renderSampleQuestionList();
   });
-
   els.tabCustom.addEventListener('click', () => {
     state.chain = [];
     state.activeChainIndex = -1;
@@ -1501,26 +1871,14 @@ function bindEvents() {
     renderChainBar();
   });
 
-  els.customMarkingScheme.addEventListener('input', () => {
-    if (state.gradingMode === 'self') rebuildSelfCheckPanel();
-  });
-  els.customMarks.addEventListener('input', () => {
-    if (state.gradingMode === 'self') rebuildSelfCheckPanel();
-  });
-
+  els.customMarkingScheme.addEventListener('input', () => { if (state.gradingMode === 'self') rebuildSelfCheckPanel(); });
+  els.customMarks.addEventListener('input', () => { if (state.gradingMode === 'self') rebuildSelfCheckPanel(); });
   els.tabGradeAi.addEventListener('click', () => setGradingMode('ai'));
   els.tabGradeSelf.addEventListener('click', () => setGradingMode('self'));
   els.btnSubmitSelf.addEventListener('click', handleSelfCheckSubmit);
 
-  els.filterLevel.addEventListener('change', () => {
-    state.filterLevel = els.filterLevel.value;
-    renderSampleQuestionList();
-  });
-  els.filterStrand.addEventListener('change', () => {
-    state.filterStrand = els.filterStrand.value;
-    renderSampleQuestionList();
-  });
-
+  els.filterLevel.addEventListener('change', () => { state.filterLevel = els.filterLevel.value; renderSampleQuestionList(); });
+  els.filterStrand.addEventListener('change', () => { state.filterStrand = els.filterStrand.value; renderSampleQuestionList(); });
   els.btnToggleHint.addEventListener('click', () => {
     const willShow = els.activeQHintContent.hidden;
     els.activeQHintContent.hidden = !willShow;
@@ -1542,6 +1900,7 @@ function bindEvents() {
   bindDropzone(els.dropzoneAnswer, els.inputAnswerFiles, 'answer');
 
   document.addEventListener('paste', e => {
+    if (!state.user) return;
     const items = Array.from(e.clipboardData?.items || []);
     const imgFiles = items.filter(i => i.type.startsWith('image/')).map(i => i.getAsFile()).filter(Boolean);
     if (!imgFiles.length) return;
@@ -1550,9 +1909,7 @@ function bindEvents() {
   });
 
   [els.studentSteps, els.studentFinalAnswer, els.customQuestionText].forEach(el => {
-    el.addEventListener('focus', () => {
-      state.lastFocusedInput = el;
-    });
+    el.addEventListener('focus', () => (state.lastFocusedInput = el));
   });
 
   els.symbolBar.querySelectorAll('.sym-btn').forEach(btn => {
@@ -1563,18 +1920,15 @@ function bindEvents() {
       const end = target.selectionEnd ?? target.value.length;
       target.value = target.value.slice(0, start) + sym + target.value.slice(end);
       target.focus();
-      const pos = start + sym.length;
-      target.setSelectionRange(pos, pos);
+      target.setSelectionRange(start + sym.length, start + sym.length);
     });
   });
 
   els.btnGrade.addEventListener('click', handleGradeSubmit);
-
   document.querySelectorAll('.similar-btn').forEach(btn => {
     btn.addEventListener('click', () => handleGenerateSimilar(btn.dataset.diff || 'same'));
   });
 
-  // PDF Export from current report / practice chain
   els.btnExportCurrentPdf.addEventListener('click', () => {
     const gradedChain = state.chain.filter(n => n.result);
     if (gradedChain.length > 0) {
@@ -1582,41 +1936,68 @@ function bindEvents() {
     }
   });
 
-  // Settings modal
+  // Teacher: Students Modal
+  els.btnOpenStudents.addEventListener('click', () => {
+    els.stuNotice.hidden = true;
+    setStudentsTab('single');
+    els.studentsModal.hidden = false;
+    loadStudentsRoster();
+  });
+  els.btnCloseStudents.addEventListener('click', () => (els.studentsModal.hidden = true));
+  els.btnDoneStudents.addEventListener('click', () => (els.studentsModal.hidden = true));
+  els.studentsModal.addEventListener('click', e => { if (e.target === els.studentsModal) els.studentsModal.hidden = true; });
+  els.tabStuSingle.addEventListener('click', () => setStudentsTab('single'));
+  els.tabStuBulk.addEventListener('click', () => setStudentsTab('bulk'));
+  els.formAddStudent.addEventListener('submit', handleAddSingleStudent);
+  els.stuFilterClass.addEventListener('change', renderStudentsTable);
+  els.stuSearchInput.addEventListener('input', renderStudentsTable);
+  els.btnRunBulkImport.addEventListener('click', handleBulkImportStudents);
+  els.btnDownloadBulkCsv.addEventListener('click', downloadBulkCredentialsCsv);
+  els.btnBackupUsersDrive.addEventListener('click', () => handleDriveRosterSync('backup'));
+  els.btnRestoreUsersDrive.addEventListener('click', () => handleDriveRosterSync('restore'));
+
+  // Teacher: Settings Modal
   els.btnOpenSettings.addEventListener('click', () => openSettingsModal('ai'));
   els.driveBarStatus.addEventListener('click', () => openSettingsModal('gdrive'));
   els.tabCfgAi.addEventListener('click', () => setSettingsTab('ai'));
   els.tabCfgGdrive.addEventListener('click', () => setSettingsTab('gdrive'));
-  els.btnCloseSettings.addEventListener('click', closeSettingsModal);
-  els.btnCancelSettings.addEventListener('click', closeSettingsModal);
+  els.btnCloseSettings.addEventListener('click', () => (els.settingsModal.hidden = true));
+  els.btnCancelSettings.addEventListener('click', () => (els.settingsModal.hidden = true));
   els.btnSaveSettings.addEventListener('click', handleSaveSettings);
   els.btnTestGdrive.addEventListener('click', handleTestGdrive);
   els.btnCopyGas.addEventListener('click', handleCopyGasScript);
-  els.settingsModal.addEventListener('click', e => {
-    if (e.target === els.settingsModal) closeSettingsModal();
-  });
+  els.settingsModal.addEventListener('click', e => { if (e.target === els.settingsModal) els.settingsModal.hidden = true; });
   document.querySelectorAll('input[name="ai-provider"]').forEach(r => {
     r.addEventListener('change', () => syncProviderFields(r.value));
   });
 
-  // Teacher Class Analytics modal
+  // Teacher: Analytics Modal
   els.btnOpenAnalytics.addEventListener('click', () => {
     els.analyticsModal.hidden = false;
     loadAndRenderAnalytics();
   });
   els.btnCloseAnalytics.addEventListener('click', () => (els.analyticsModal.hidden = true));
   els.btnDoneAnalytics.addEventListener('click', () => (els.analyticsModal.hidden = true));
-  els.analyticsModal.addEventListener('click', e => {
-    if (e.target === els.analyticsModal) els.analyticsModal.hidden = true;
-  });
+  els.analyticsModal.addEventListener('click', e => { if (e.target === els.analyticsModal) els.analyticsModal.hidden = true; });
   els.analyticsClassFilter.addEventListener('change', loadAndRenderAnalytics);
+  els.analyticsStudentSearch.addEventListener('input', loadAndRenderAnalytics);
   els.btnSyncAllDrive.addEventListener('click', handleSyncAllToDrive);
-  els.btnExportCsv.addEventListener('click', () => {
-    const cls = els.analyticsClassFilter.value || 'all';
-    window.location.href = `/api/analytics/export.csv?className=${encodeURIComponent(cls)}`;
-  });
+  els.btnExportCsv.addEventListener('click', handleExportCsvAuthenticated);
 
-  // History / Mistake Notebook drawer
+  // Change Password Modal
+  els.btnOpenPassword.addEventListener('click', () => {
+    els.pwdMsg.hidden = true;
+    els.pwdOld.value = '';
+    els.pwdNew.value = '';
+    els.pwdConfirm.value = '';
+    els.passwordModal.hidden = false;
+  });
+  els.btnClosePwd.addEventListener('click', () => (els.passwordModal.hidden = true));
+  els.btnCancelPwd.addEventListener('click', () => (els.passwordModal.hidden = true));
+  els.passwordModal.addEventListener('click', e => { if (e.target === els.passwordModal) els.passwordModal.hidden = true; });
+  els.formChangePwd.addEventListener('submit', handleChangePassword);
+
+  // History drawer
   els.btnOpenHistory.addEventListener('click', () => {
     renderHistoryDrawer();
     els.historyDrawer.hidden = false;
@@ -1629,29 +2010,53 @@ function bindEvents() {
   });
   els.btnCloseHistory.addEventListener('click', () => (els.historyDrawer.hidden = true));
   els.btnDoneHistory.addEventListener('click', () => (els.historyDrawer.hidden = true));
-  els.historyDrawer.addEventListener('click', e => {
-    if (e.target === els.historyDrawer) els.historyDrawer.hidden = true;
-  });
+  els.historyDrawer.addEventListener('click', e => { if (e.target === els.historyDrawer) els.historyDrawer.hidden = true; });
   els.btnClearHistory.addEventListener('click', () => {
     state.history = [];
-    persistHistory();
+    persistUserHistory();
     renderHistoryDrawer();
   });
 }
 
 // ================= BOOTSTRAP =================
-function init() {
-  els.stuClass.value = state.studentProfile.className || '';
-  els.stuNo.value = state.studentProfile.studentNo || '';
-  els.stuName.value = state.studentProfile.studentName || '';
-
+async function bootstrap() {
   populateCustomTopicSelect();
   renderSampleQuestionList();
   renderActiveQuestionCard();
   rebuildSelfCheckPanel();
-  renderHistoryDrawer();
   bindEvents();
-  fetchServerStatus();
+  setLoginRoleTab('student');
+
+  // Load public branding
+  try {
+    const pub = await parseJsonSafe(await fetch('/api/public-info'));
+    if (pub.ok && pub.schoolName) applyBrandName(pub.schoolName);
+  } catch {
+    // ignore
+  }
+
+  // Restore active session if token exists
+  if (state.token) {
+    try {
+      const resp = await apiFetch('/api/auth/me');
+      const data = await parseJsonSafe(resp);
+      if (resp.ok && data.ok && data.user) {
+        state.user = data.user;
+        state.aiReady = Boolean(data.aiReady);
+        state.aiModel = data.aiModel || '';
+        state.hasGdriveWebhook = Boolean(data.hasGdriveWebhook);
+        applyBrandName(data.schoolName || state.schoolName);
+        applyAuthenticatedUI();
+        return;
+      }
+    } catch {
+      // fall through to login screen
+    }
+    state.token = '';
+    localStorage.removeItem(STORAGE_TOKEN_KEY);
+  }
+
+  applyAuthenticatedUI();
 }
 
-init();
+bootstrap();
