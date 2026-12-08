@@ -1,0 +1,16 @@
+services:
+  - type: web
+    name: hk-math-ai-grader
+    runtime: node
+    plan: free
+    buildCommand: echo "Zero external build dependencies"
+    startCommand: node server.mjs
+    envVars:
+      - key: NODE_VERSION
+        value: 22
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: GDRIVE_WEBHOOK_URL
+        sync: false
+      - key: GDRIVE_SECRET
+        sync: false

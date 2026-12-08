@@ -1,0 +1,13 @@
+{
+  "name": "hk-secondary-math-ai-grader",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "香港中學數學（必修部分）通用 AI 改卷與類似題目生成練習工具",
+  "scripts": {
+    "start": "node server.mjs"
+  },
+  "engines": {
+    "node": ">=18.0.0"
+  }
+}
