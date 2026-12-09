@@ -1152,14 +1152,16 @@ async function handleGradeSubmit() {
   const studentSteps = els.studentSteps.value.trim();
   const studentAnswerText = els.studentFinalAnswer.value.trim();
 
-  if (!qPayload.questionText && qPayload.questionImages.length === 0) {
+   const hasAnyImage = qPayload.questionImages.length > 0 || state.answerImages.length > 0;
+
+  if (!qPayload.questionText && !hasAnyImage) {
     els.submitError.hidden = false;
-    els.submitError.textContent = '請先輸入題目內容，或上傳題目圖片。';
+    els.submitError.textContent = '請先輸入題目內容，或上傳「題目＋作答」相片。';
     return;
   }
-  if (!studentSteps && !studentAnswerText && state.answerImages.length === 0) {
+  if (!studentSteps && !studentAnswerText && !hasAnyImage) {
     els.submitError.hidden = false;
-    els.submitError.textContent = '請輸入你的解題步驟／答案，或上傳手寫作答圖片。';
+    els.submitError.textContent = '請輸入你的解題步驟／答案，或上傳手寫作答相片。';
     return;
   }
 
