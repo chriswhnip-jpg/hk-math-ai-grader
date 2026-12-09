@@ -510,7 +510,7 @@ function handleLogout(optionalMessage = '') {
 }
 
 // ================= IMAGE COMPRESSION =================
-function compressImageFile(file, maxDim = 1600, quality = 0.84) {
+function compressImageFile(file, maxDim = 1080, quality = 0.72) {
   return new Promise((resolve, reject) => {
     const reader = new FileReader();
     reader.onload = () => {
